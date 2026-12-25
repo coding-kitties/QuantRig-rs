@@ -1,0 +1,51 @@
+[package]
+name = "quantrig-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+csv = "1"
+parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+shaku = "0.6.2"
+ureq = "2"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "trend_following"
+path = "examples/algorithm_examples/strategies_showcase/01_trend_following/main.rs"
+
+[[test]]
+name = "backtesting"
+path = "tests/app/backtesting.rs"
+
+[[test]]
+name = "trading_services"
+path = "tests/services/trading_services.rs"
+
+[[test]]
+name = "confluence_scoring"
+path = "tests/strategies/confluence_scoring.rs"
+
+[[test]]
+name = "domain_models"
+path = "tests/domain/models/main.rs"
+
+[[test]]
+name = "event_backtesting"
+path = "tests/infrastructure/backtesting/event_tests.rs"
+
+[[test]]
+name = "data_providers"
+path = "tests/infrastructure/data_providers/providers_tests.rs"
+
+[[test]]
+name = "sqlite_trading"
+path = "tests/infrastructure/repositories/sqlite_trading_tests.rs"
