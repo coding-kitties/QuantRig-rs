@@ -9,8 +9,11 @@ use super::{
     indicators::{atr_percent, ema_spread, lower_band_distance, macd_histogram, rsi},
 };
 
+/// Looks for a rebound in an uptrend. Entry requires positive EMA spread and
+/// MACD histogram, RSI below 70, ATR at most 4% of price, and a bullish crossover.
 #[derive(Default)]
 pub struct TrendPullbackStrategy {
+    /// Selects the instrument and candle interval shared by all pullback indicators.
     pub market: Market,
 }
 

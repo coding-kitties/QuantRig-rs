@@ -6,9 +6,13 @@ use quantrig_rs::app::{
 
 use super::{Market, indicators::ema_spread};
 
+/// Opens long when the fast EMA crosses above the slow EMA and exits on the reverse cross.
 pub struct EmaCrossoverStrategy {
+    /// Selects the instrument and candle interval for both moving averages.
     pub market: Market,
+    /// Fast EMA period in candles (default 20). Must be positive and shorter than `slow_period`.
     pub fast_period: usize,
+    /// Slow EMA period in candles (default 50). The crossover needs one additional observation.
     pub slow_period: usize,
 }
 

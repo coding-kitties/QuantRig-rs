@@ -11,14 +11,18 @@ use crate::services::market_data::PreparedData;
 pub struct Schedule(TimeFrame);
 
 impl Schedule {
+    /// Select the execution series by candle interval, not by elapsed wall-clock time.
     pub fn every(frame: TimeFrame) -> Self {
         Self(frame)
     }
 }
 
+/// Base allocation for a position before applying cash and exposure limits.
 #[derive(Clone, Debug)]
 pub struct PositionSize {
+    /// Base asset of the execution pair, such as `BTC` for BTC/EUR.
     symbol: String,
+    /// Share of the sizing budget in percentage points, not a decimal fraction.
     percentage: f64,
 }
 
@@ -35,15 +39,23 @@ impl PositionSize {
 /// Strategy authors own parameters and rules. Each run gets independent scoring,
 /// delay state, indicator histories and decision traces.
 pub trait ConfluenceScoringStrategy {
+    /// Stable strategy name used in reports and order metadata.
     fn algorithm_id(&self) -> &str;
+    /// Candle interval that drives decisions for the study instrument.
     fn schedule(&self) -> Schedule;
+    /// Declare one matching execution series and any additional indicator inputs.
     fn data_sources(&self) -> Vec<DataSource>;
+    /// The single-instrument engine expects one allocation for the study's base asset.
     fn position_sizes(&self) -> Vec<PositionSize>;
+    /// Register named calculations, their inputs and minimum history requirements.
     fn indicator_configs(&self) -> Vec<IndicatorConfig>;
+    /// Define the rules and score thresholds that qualify each trading action.
     fn confluence_cards(&self) -> Vec<ConfluenceScoreConfig>;
+    /// Configure protective exits, sizing, cooldowns and exposure limits.
     fn long_rules(&self) -> LongRules {
         LongRules::default()
     }
+    /// Configure staged entries and partial exits. Scale-in cards require these rules.
     fn scaling_rules(&self) -> Option<ScalingRules> {
         None
     }

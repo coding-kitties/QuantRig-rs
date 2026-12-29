@@ -23,7 +23,10 @@ pub fn daily_bars(bars: &[Bar]) -> Vec<OhlcvBar> {
 }
 
 /// Trade two-hour EMA momentum only when the last two completed daily closes are rising.
-pub struct DailyConfirmation(pub Market);
+pub struct DailyConfirmation(
+    /// Execution market and interval. The confirmation series always uses daily candles.
+    pub Market,
+);
 
 impl ConfluenceScoringStrategy for DailyConfirmation {
     fn algorithm_id(&self) -> &str {

@@ -17,10 +17,14 @@ use quantrig_rs::infrastructure::data_providers::{
     VendorOhlcvDataProvider,
 };
 
+/// Market settings shared by the showcase strategies. Defaults to two-hour BTC/EUR on Bitvavo.
 #[derive(Clone)]
 pub struct Market {
+    /// Exchange, base asset and quote currency used for data lookup and execution.
     universe: Universe,
+    /// Candle duration. Strategies evaluate at each completed candle's close.
     frame: TimeFrame,
+    /// Number of candles to fetch before the study. `None` uses each strategy's own lookback.
     warmup: Option<usize>,
 }
 

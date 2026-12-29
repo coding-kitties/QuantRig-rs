@@ -98,12 +98,18 @@ pub enum MissingDataPolicy {
 /// A strategy's logical dataset. Provider configuration stays with the adapter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DataSource {
+    /// Logical name used by indicator configurations and strategy data lookups.
     pub identifier: String,
+    /// Market and asset pair that identify this dataset independently of its provider.
     pub universe: Universe,
+    /// Kind of observations requested, including the candle interval for OHLCV.
     pub data_type: DataType,
+    /// Pin a registered provider by ID instead of selecting one by priority.
     pub data_provider_identifier: Option<String>,
-    /// Number of prior candles to fetch and retain in each rolling view.
+    /// Limit rolling views to this many rows and extend OHLCV fetches by this many
+    /// candles. Zero keeps all visible rows without extending the fetch range.
     pub warmup_window: usize,
+    /// Whether gaps in the expected OHLCV candle grid are allowed.
     pub missing_data_policy: MissingDataPolicy,
 }
 

@@ -9,8 +9,11 @@ use super::{
     indicators::{ema_spread, rsi},
 };
 
+/// Opens long when RSI(21) is below 30 and the close is above EMA(10).
+/// The exit card fires when RSI reaches 70 or the close falls below EMA(10).
 #[derive(Default)]
 pub struct RsiEmaStrategy {
+    /// Selects the instrument and candle interval used by both indicators.
     pub market: Market,
 }
 
