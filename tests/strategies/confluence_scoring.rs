@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use quantrig_rs::{
     app::{
         BacktestDateRange, BacktestError, BacktestWindow, Backtester, Bar, Comparison,
-        ConfluenceScoreConfig, ConfluenceScoringStrategy, IndicatorConfig, IndicatorRule,
+        ConfluenceScoreConfig, ConfluenceScoringEngine, IndicatorConfig, IndicatorRule,
         LookbackScope, ReadinessPolicy, ScalingRules, ScoreExpression, Signal, SignalSide,
         Strategy, StrategyContext, Study, Universe,
     },
@@ -24,7 +24,7 @@ fn bars(closes: &[f64]) -> Vec<Bar> {
 }
 
 fn indicator() -> IndicatorConfig {
-    IndicatorConfig::new("close", 1, |bars| {
+    IndicatorConfig::from_parts("close", 1, |bars| {
         Ok(BTreeMap::from([(
             "value".to_owned(),
             bars.iter().map(|bar| bar.close).collect(),
@@ -39,7 +39,7 @@ fn card(
     threshold: f64,
     comparison: Comparison,
 ) -> ConfluenceScoreConfig {
-    let rule = IndicatorRule::new(
+    let rule = IndicatorRule::from_parts(
         "close",
         "value",
         threshold,
@@ -52,7 +52,7 @@ fn card(
     if side == SignalSide::ScaleIn {
         ConfluenceScoreConfig::scale_in(id, 0, rules, thresholds).unwrap()
     } else {
-        ConfluenceScoreConfig::new(id, side, rules, thresholds).unwrap()
+        ConfluenceScoreConfig::from_parts(id, side, rules, thresholds).unwrap()
     }
 }
 
@@ -74,12 +74,120 @@ fn study(bars: &[Bar]) -> Study {
 }
 
 #[test]
+fn declarative_strategy_precomputes_once_per_run_and_sizes_from_percentage() {
+    use quantrig_rs::app::{
+        AppConfig, BacktestMode, ConfluenceScoringStrategy, DataSource, IndicatorExecution,
+        IndicatorOutputs, PositionSize, Schedule, TimeFrame, create_app,
+    };
+    use quantrig_rs::infrastructure::data_providers::{InMemoryOhlcvDataProvider, OhlcvBar};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Definition {
+        calls: Arc<AtomicUsize>,
+        frame: TimeFrame,
+    }
+    impl ConfluenceScoringStrategy for Definition {
+        fn algorithm_id(&self) -> &str {
+            "declarative"
+        }
+        fn schedule(&self) -> Schedule {
+            Schedule::every(self.frame)
+        }
+        fn position_sizes(&self) -> Vec<PositionSize> {
+            vec![PositionSize::percentage("BTC", 20.0)]
+        }
+        fn data_sources(&self) -> Vec<DataSource> {
+            vec![
+                DataSource::ohlcv("BTC/EUR", TimeFrame::Minute)
+                    .identifier("prices")
+                    .market("TEST")
+                    .warmup_window(2),
+            ]
+        }
+        fn indicator_configs(&self) -> Vec<IndicatorConfig> {
+            let calls = self.calls.clone();
+            vec![
+                IndicatorConfig::new("close")
+                    .data_source("prices")
+                    .minimum_history(2)
+                    .output_columns(["price"])
+                    .execution(IndicatorExecution::Precompute)
+                    .calculate(move |bars| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(IndicatorOutputs::from([(
+                            "price".into(),
+                            bars.iter().map(|b| b.close).collect(),
+                        )]))
+                    }),
+            ]
+        }
+        fn confluence_cards(&self) -> Vec<ConfluenceScoreConfig> {
+            vec![
+                ConfluenceScoreConfig::new("entry")
+                    .side(SignalSide::OpenLong)
+                    .rule(
+                        "positive",
+                        IndicatorRule::new("close", "price")
+                            .greater_than(0.0)
+                            .group_weight("price", 1.0),
+                    )
+                    .group_threshold("price", 1.0),
+            ]
+        }
+    }
+
+    let mut study = study(&bars(&[1.0, 2.0]));
+    study.window.train_range = BacktestDateRange::new(120, 240).unwrap();
+    for (backtest_mode, expected_time) in [
+        (BacktestMode::Vector, 120),
+        (BacktestMode::EventDriven, 180),
+    ] {
+        let mut app = create_app(AppConfig {
+            backtest_mode,
+            ..Default::default()
+        });
+        app.add_data_provider(InMemoryOhlcvDataProvider::new(
+            [0, 60, 120, 180]
+                .map(|timestamp| OhlcvBar {
+                    timestamp,
+                    open: 10.0,
+                    close: 10.0,
+                    high: 10.0,
+                    low: 10.0,
+                    volume: 0.0,
+                })
+                .to_vec(),
+        ))
+        .unwrap();
+        let mut strategy = Definition {
+            calls: Arc::default(),
+            frame: TimeFrame::Minute,
+        };
+        for run in 1..=2 {
+            let report = app.run_backtest(&strategy, &study).unwrap();
+            assert_eq!(strategy.calls.load(Ordering::Relaxed), run);
+            assert_eq!(report.fills.len(), 1);
+            assert_eq!(
+                (report.fills[0].timestamp, report.fills[0].quantity),
+                (expected_time, 2.0)
+            );
+        }
+        strategy.frame = TimeFrame::Day;
+        assert!(app.run_backtest(&strategy, &study).is_err());
+        assert_eq!(strategy.calls.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
 fn normal_and_override_paths_include_thresholds_but_cannot_bypass_gates() {
     let mut entry = card("entry", SignalSide::OpenLong, 10.0, Comparison::Equal);
     for (name, threshold) in [("extreme", 20.0), ("eligible", 5.0), ("blocked", 25.0)] {
         entry.rules.insert(
             name.into(),
-            IndicatorRule::new(
+            IndicatorRule::from_parts(
                 "close",
                 "value",
                 threshold,
@@ -111,7 +219,7 @@ fn normal_and_override_paths_include_thresholds_but_cannot_bypass_gates() {
         (25.0, false, true, true, false),
     ] {
         let strategy =
-            ConfluenceScoringStrategy::new("paths", "BTC", vec![indicator()], vec![entry.clone()])
+            ConfluenceScoringEngine::new("paths", "BTC", vec![indicator()], vec![entry.clone()])
                 .unwrap();
         let bars = bars(&[price]);
         let intents = strategy
@@ -138,7 +246,7 @@ fn normal_and_override_paths_include_thresholds_but_cannot_bypass_gates() {
     // An override can match while a hard requirement stays false.
     entry.requirements[0].1 = ScoreExpression::Rule("trigger".into());
     let strategy =
-        ConfluenceScoringStrategy::new("paths", "BTC", vec![indicator()], vec![entry]).unwrap();
+        ConfluenceScoringEngine::new("paths", "BTC", vec![indicator()], vec![entry]).unwrap();
     assert_eq!(
         strategy.generate_signal_series(&bars(&[20.0])).unwrap()[0].values,
         [false]
@@ -147,7 +255,7 @@ fn normal_and_override_paths_include_thresholds_but_cannot_bypass_gates() {
 
 #[test]
 fn batch_masks_fail_closed_until_indicator_values_are_available() {
-    let indicator = IndicatorConfig::new("close", 2, |_| {
+    let indicator = IndicatorConfig::from_parts("close", 2, |_| {
         Ok(BTreeMap::from([(
             "value".into(),
             vec![20.0, f64::NAN, f64::INFINITY, 20.0],
@@ -161,7 +269,7 @@ fn batch_masks_fail_closed_until_indicator_values_are_available() {
         Comparison::GreaterThanOrEqual,
     );
     let strategy =
-        ConfluenceScoringStrategy::new("batch", "BTC", vec![indicator], vec![entry]).unwrap();
+        ConfluenceScoringEngine::new("batch", "BTC", vec![indicator], vec![entry]).unwrap();
     let masks = strategy.generate_signal_series(&bars(&[20.0; 4])).unwrap();
     assert_eq!(masks.len(), 1);
     assert_eq!(
@@ -205,8 +313,7 @@ fn score_configuration_rejects_unknown_references_and_unreachable_thresholds() {
     ] {
         let mut entry = entry.clone();
         entry.override_triggers = Some(ScoreExpression::All(vec![expression]));
-        let result =
-            ConfluenceScoringStrategy::new("invalid", "BTC", vec![indicator()], vec![entry]);
+        let result = ConfluenceScoringEngine::new("invalid", "BTC", vec![indicator()], vec![entry]);
         assert_eq!(result.unwrap_err(), BacktestError::InvalidInput(expected));
     }
 }
@@ -223,8 +330,7 @@ fn batch_comparisons_preserve_exact_threshold_boundaries() {
     ] {
         let entry = card("entry", SignalSide::OpenLong, 10.0, comparison);
         let strategy =
-            ConfluenceScoringStrategy::new("compare", "BTC", vec![indicator()], vec![entry])
-                .unwrap();
+            ConfluenceScoringEngine::new("compare", "BTC", vec![indicator()], vec![entry]).unwrap();
         assert_eq!(
             strategy
                 .generate_signal_series(&bars(&[9.0, 10.0, 11.0]))
@@ -251,7 +357,7 @@ fn negative_evidence_can_make_a_multi_group_card_fail() {
         .insert("secondary".into(), 2.0);
     entry.rules.insert(
         "penalty".into(),
-        IndicatorRule::new(
+        IndicatorRule::from_parts(
             "close",
             "value",
             20.0,
@@ -262,7 +368,7 @@ fn negative_evidence_can_make_a_multi_group_card_fail() {
     );
     entry.group_thresholds.insert("secondary".into(), 2.0);
     let strategy =
-        ConfluenceScoringStrategy::new("signed", "BTC", vec![indicator()], vec![entry]).unwrap();
+        ConfluenceScoringEngine::new("signed", "BTC", vec![indicator()], vec![entry]).unwrap();
     assert_eq!(
         strategy
             .generate_signal_series(&bars(&[10.0, 20.0]))
@@ -286,7 +392,7 @@ fn batch_evaluation_rejects_missing_outputs_and_length_mismatches() {
             "indicator outputs must be named and aligned with bars",
         ),
     ] {
-        let indicator = IndicatorConfig::new("close", 1, move |_| {
+        let indicator = IndicatorConfig::from_parts("close", 1, move |_| {
             Ok(BTreeMap::from([(output.into(), values.clone())]))
         })
         .unwrap();
@@ -297,7 +403,7 @@ fn batch_evaluation_rejects_missing_outputs_and_length_mismatches() {
             Comparison::GreaterThanOrEqual,
         );
         let strategy =
-            ConfluenceScoringStrategy::new("invalid", "BTC", vec![indicator], vec![entry]).unwrap();
+            ConfluenceScoringEngine::new("invalid", "BTC", vec![indicator], vec![entry]).unwrap();
         assert_eq!(
             strategy
                 .generate_signal_series(&bars(&[10.0, 10.0]))
@@ -311,7 +417,7 @@ fn batch_evaluation_rejects_missing_outputs_and_length_mismatches() {
 fn score_cards_emit_traced_entry_and_exit_fills() {
     let bars = bars(&[5.0, 6.0, 25.0]);
     let study = study(&bars);
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "confluence",
         "BTC",
         vec![indicator()],
@@ -365,7 +471,7 @@ fn scale_in_stages_advance_only_after_accepted_fills() {
         8.0,
         Comparison::LessThanOrEqual,
     );
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "ladder",
         "BTC",
         vec![indicator()],
@@ -408,7 +514,7 @@ fn scale_in_stages_advance_only_after_accepted_fills() {
 fn position_scoped_lookback_does_not_reuse_pre_entry_evidence() {
     let bars = bars(&[10.0, 10.0, 5.0, 10.0, 10.0]);
     let study = study(&bars);
-    let mut close_rule = IndicatorRule::new(
+    let mut close_rule = IndicatorRule::from_parts(
         "close",
         "value",
         9.0,
@@ -419,18 +525,18 @@ fn position_scoped_lookback_does_not_reuse_pre_entry_evidence() {
     close_rule.output = "exit".into();
     close_rule.lookback_period = 3;
     close_rule.lookback_scope = LookbackScope::Position;
-    let exit = ConfluenceScoreConfig::new(
+    let exit = ConfluenceScoreConfig::from_parts(
         "position-exit",
         SignalSide::CloseLong,
         BTreeMap::from([("confirmed".to_owned(), close_rule)]),
         BTreeMap::from([("primary".to_owned(), 1.0)]),
     )
     .unwrap();
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "position-scoped",
         "BTC",
         vec![
-            IndicatorConfig::new("close", 1, |bars| {
+            IndicatorConfig::from_parts("close", 1, |bars| {
                 Ok(BTreeMap::from([
                     (
                         "value".to_owned(),
@@ -470,7 +576,7 @@ fn position_scoped_lookback_does_not_reuse_pre_entry_evidence() {
 fn short_cards_open_and_close_a_short_position() {
     let bars = bars(&[20.0, 10.0]);
     let study = study(&bars);
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "short-confluence",
         "BTC",
         vec![indicator()],
@@ -516,7 +622,7 @@ fn continuous_delay_resets_when_the_card_stops_qualifying() {
         Comparison::LessThanOrEqual,
     );
     delayed_entry.initial_delay = 2;
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "delayed-confluence",
         "BTC",
         vec![indicator()],
@@ -541,7 +647,7 @@ fn continuous_delay_resets_when_the_card_stops_qualifying() {
 fn qualification_path_readiness_can_ignore_unrelated_cold_rules() {
     let bars = bars(&[5.0, 5.0]);
     let study = study(&bars);
-    let setup = IndicatorRule::new(
+    let setup = IndicatorRule::from_parts(
         "close",
         "value",
         10.0,
@@ -549,7 +655,7 @@ fn qualification_path_readiness_can_ignore_unrelated_cold_rules() {
         BTreeMap::from([("primary".to_owned(), 1.0)]),
     )
     .unwrap();
-    let cold = IndicatorRule::new(
+    let cold = IndicatorRule::from_parts(
         "late",
         "value",
         10.0,
@@ -557,7 +663,7 @@ fn qualification_path_readiness_can_ignore_unrelated_cold_rules() {
         BTreeMap::new(),
     )
     .unwrap();
-    let mut entry = ConfluenceScoreConfig::new(
+    let mut entry = ConfluenceScoreConfig::from_parts(
         "entry",
         SignalSide::OpenLong,
         BTreeMap::from([("setup".to_owned(), setup), ("cold".to_owned(), cold)]),
@@ -566,12 +672,12 @@ fn qualification_path_readiness_can_ignore_unrelated_cold_rules() {
     .unwrap();
     entry.override_triggers = Some(ScoreExpression::Rule("setup".into()));
     entry.readiness_policy = ReadinessPolicy::QualificationPaths;
-    let strategy = ConfluenceScoringStrategy::new(
+    let strategy = ConfluenceScoringEngine::new(
         "qualification-path",
         "BTC",
         vec![
             indicator(),
-            IndicatorConfig::new("late", 3, |bars| {
+            IndicatorConfig::from_parts("late", 3, |bars| {
                 Ok(BTreeMap::from([(
                     "value".to_owned(),
                     bars.iter().map(|bar| bar.close).collect(),
@@ -594,7 +700,7 @@ fn qualification_path_readiness_can_ignore_unrelated_cold_rules() {
 fn max_group_aggregation_credits_only_the_largest_matching_rule() {
     let bars = bars(&[5.0, 5.0]);
     let study = study(&bars);
-    let first = IndicatorRule::new(
+    let first = IndicatorRule::from_parts(
         "close",
         "value",
         10.0,
@@ -602,7 +708,7 @@ fn max_group_aggregation_credits_only_the_largest_matching_rule() {
         BTreeMap::from([("primary".to_owned(), 1.0)]),
     )
     .unwrap();
-    let second = IndicatorRule::new(
+    let second = IndicatorRule::from_parts(
         "close",
         "value",
         10.0,
@@ -610,7 +716,7 @@ fn max_group_aggregation_credits_only_the_largest_matching_rule() {
         BTreeMap::from([("primary".to_owned(), 2.0)]),
     )
     .unwrap();
-    let mut entry = ConfluenceScoreConfig::new(
+    let mut entry = ConfluenceScoreConfig::from_parts(
         "entry",
         SignalSide::OpenLong,
         BTreeMap::from([("first".to_owned(), first), ("second".to_owned(), second)]),
@@ -621,8 +727,7 @@ fn max_group_aggregation_credits_only_the_largest_matching_rule() {
         .group_aggregation
         .insert("primary".into(), quantrig_rs::app::GroupAggregation::Max);
     let strategy =
-        ConfluenceScoringStrategy::new("max-scoring", "BTC", vec![indicator()], vec![entry])
-            .unwrap();
+        ConfluenceScoringEngine::new("max-scoring", "BTC", vec![indicator()], vec![entry]).unwrap();
     let report = Backtester::new(InMemoryDataProvider::new(&study.universe, &bars))
         .run(&strategy, &study)
         .unwrap();

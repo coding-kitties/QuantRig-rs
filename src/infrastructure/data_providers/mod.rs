@@ -11,8 +11,64 @@ pub use files::{
 pub use http::{HttpTransport, UreqTransport};
 
 use crate::domain::backtesting::{BacktestDateRange, DataProvider, Universe};
+use crate::domain::data_provider::{DataSet, DataSource, DataType};
 use crate::domain::models::Bar;
 use crate::domain::{BacktestError, Result};
+
+/// Historical ticker or custom observations bound to a single named dataset.
+pub struct InMemoryDatasetProvider {
+    identifier: String,
+    data: DataSet,
+}
+
+impl InMemoryDatasetProvider {
+    pub fn new(identifier: impl Into<String>, mut data: DataSet) -> Self {
+        match &mut data {
+            DataSet::Ohlcv(rows) => rows.sort_unstable_by_key(|b| b.timestamp),
+            DataSet::Tickers(rows) => rows.sort_unstable_by_key(|t| t.timestamp),
+            DataSet::Custom(rows) => rows.sort_by_key(|p| (p.available_at, p.timestamp)),
+        }
+        Self {
+            identifier: identifier.into(),
+            data,
+        }
+    }
+}
+
+impl crate::domain::data_provider::DataProvider for InMemoryDatasetProvider {
+    fn has_data(&self, source: &DataSource) -> bool {
+        source.identifier == self.identifier
+            && matches!(
+                (&self.data, source.data_type),
+                (DataSet::Ohlcv(_), DataType::Ohlcv(_))
+                    | (DataSet::Tickers(_), DataType::Ticker)
+                    | (DataSet::Custom(_), DataType::Custom)
+            )
+    }
+
+    fn get_data(&self, source: &DataSource, range: BacktestDateRange) -> Result<DataSet> {
+        if !self.has_data(source) {
+            return Err(BacktestError::NoData);
+        }
+        Ok(match &self.data {
+            DataSet::Ohlcv(rows) => DataSet::Ohlcv(indexed_range(rows, range, |b| b.timestamp)),
+            DataSet::Tickers(rows) => DataSet::Tickers(indexed_range(rows, range, |t| t.timestamp)),
+            DataSet::Custom(rows) => {
+                DataSet::Custom(indexed_range(rows, range, |p| p.available_at))
+            }
+        })
+    }
+}
+
+fn indexed_range<T: Clone>(
+    rows: &[T],
+    range: BacktestDateRange,
+    time: impl Fn(&T) -> i64,
+) -> Vec<T> {
+    let start = rows.partition_point(|row| time(row) < range.start());
+    let end = rows.partition_point(|row| time(row) <= range.end());
+    rows[start..end].to_vec()
+}
 
 fn data_error(message: impl Into<String>) -> BacktestError {
     BacktestError::MarketData(message.into())

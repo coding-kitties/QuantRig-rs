@@ -1,6 +1,6 @@
 //! Backtest configuration, results, and interfaces for data and execution.
 
-use super::models::Bar;
+use super::models::{Bar, PortfolioSnapshot, PositionSnapshot};
 use super::{BacktestError, Result};
 use crate::strategies::{DecisionTrace, Signal};
 pub use crate::strategies::{LongRules, ScalingRules, StopLoss, Strategy, StrategyContext};
@@ -58,7 +58,7 @@ impl BacktestWindow {
 }
 
 /// Identifies the market and instrument being simulated.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Universe {
     pub market: String,
     /// Symbol used to match a strategy and its intents to the study.
@@ -75,6 +75,33 @@ pub struct Study {
     pub window: BacktestWindow,
     /// Starting cash; the default engine requires a finite, positive value.
     pub initial_capital: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotInterval {
+    /// Last available in-window bar of each UTC day.
+    #[default]
+    Daily,
+    /// Once per settled fill, not for the temporary order reservation.
+    EveryTransaction,
+    /// Once per in-window bar, including bars without fills.
+    StrategyIteration,
+}
+
+/// Per-run settings. Passing a study alone selects daily snapshots.
+#[derive(Clone, Copy, Debug)]
+pub struct RunConfiguration<'a> {
+    pub study: &'a Study,
+    pub snapshot_interval: SnapshotInterval,
+}
+
+impl<'a> From<&'a Study> for RunConfiguration<'a> {
+    fn from(study: &'a Study) -> Self {
+        Self {
+            study,
+            snapshot_interval: SnapshotInterval::default(),
+        }
+    }
 }
 
 /// Supplies historical market data for a backtest.
@@ -104,6 +131,20 @@ pub trait BacktestEngine {
     /// Returns an error if execution cannot proceed, for example because of
     /// invalid inputs or a strategy failure.
     fn run(&self, study: &Study, strategy: &dyn Strategy, bars: &[Bar]) -> Result<BacktestResult>;
+
+    fn run_configured(
+        &self,
+        config: RunConfiguration<'_>,
+        strategy: &dyn Strategy,
+        bars: &[Bar],
+    ) -> Result<BacktestResult> {
+        if config.snapshot_interval != SnapshotInterval::default() {
+            return Err(BacktestError::InvalidInput(
+                "engine does not support custom snapshot interval",
+            ));
+        }
+        self.run(config.study, strategy, bars)
+    }
 }
 
 /// An executed trade, distinct from an intent that may not be filled.
@@ -150,6 +191,8 @@ pub struct BacktestResult {
     pub study_name: String,
     pub strategy_name: String,
     pub fills: Vec<Fill>,
+    pub portfolio_snapshots: Vec<PortfolioSnapshot>,
+    pub position_snapshots: Vec<PositionSnapshot>,
     pub equity: Vec<EquityPoint>,
     /// Last marked account value, including positions still open at the end.
     pub final_equity: f64,

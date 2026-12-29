@@ -1,88 +1,86 @@
-use std::collections::BTreeMap;
-
 use quantrig_rs::app::{
-    Comparison, ConfluenceScoreConfig, ConfluenceScoringStrategy, IndicatorConfig, IndicatorRule,
-    LongRules, Result, SignalSide, StopLoss,
+    ConfluenceScoreConfig, ConfluenceScoringStrategy, DataSource, IndicatorConfig,
+    IndicatorExecution, IndicatorOutputs, IndicatorRule, LongRules, PositionSize, Schedule,
+    SignalSide, StopLoss,
 };
 
-use super::indicators::{ema_spread, rsi};
+use super::{
+    Market,
+    indicators::{ema_spread, rsi},
+};
 
-fn rule(
-    indicator_id: &str,
-    output: &str,
-    threshold: f64,
-    comparison: Comparison,
-    group: &str,
-) -> Result<IndicatorRule> {
-    IndicatorRule::new(
-        indicator_id,
-        output,
-        threshold,
-        comparison,
-        BTreeMap::from([(group.to_owned(), 1.0)]),
-    )
+#[derive(Default)]
+pub struct RsiEmaStrategy {
+    pub market: Market,
 }
 
-pub fn build() -> Result<ConfluenceScoringStrategy> {
-    let indicators = IndicatorConfig::new("rsi-ema", 22, |bars| {
-        let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
-        Ok(BTreeMap::from([
-            ("rsi".to_owned(), rsi(&close, 21)),
-            ("ema-spread".to_owned(), ema_spread(&close, 1, 10)),
-        ]))
-    })?;
-
-    let exit = ConfluenceScoreConfig::new(
-        "overbought-or-downtrend",
-        SignalSide::CloseLong,
-        BTreeMap::from([
-            (
-                "overbought".to_owned(),
-                rule(
-                    "rsi-ema",
-                    "rsi",
-                    70.0,
-                    Comparison::GreaterThanOrEqual,
-                    "exit",
-                )?,
-            ),
-            (
-                "downtrend".to_owned(),
-                rule("rsi-ema", "ema-spread", 0.0, Comparison::LessThan, "exit")?,
-            ),
-        ]),
-        BTreeMap::from([("exit".to_owned(), 1.0)]),
-    )?;
-    let entry = ConfluenceScoreConfig::new(
-        "oversold-uptrend",
-        SignalSide::OpenLong,
-        BTreeMap::from([
-            (
-                "oversold".to_owned(),
-                rule("rsi-ema", "rsi", 30.0, Comparison::LessThan, "oversold")?,
-            ),
-            (
-                "uptrend".to_owned(),
-                rule(
-                    "rsi-ema",
-                    "ema-spread",
-                    0.0,
-                    Comparison::GreaterThan,
+impl ConfluenceScoringStrategy for RsiEmaStrategy {
+    fn algorithm_id(&self) -> &str {
+        "rsi-ema"
+    }
+    fn schedule(&self) -> Schedule {
+        Schedule::every(self.market.frame)
+    }
+    fn data_sources(&self) -> Vec<DataSource> {
+        vec![self.market.prices(60)]
+    }
+    fn position_sizes(&self) -> Vec<PositionSize> {
+        vec![PositionSize::percentage(&self.market.universe.symbol, 25.0)]
+    }
+    fn long_rules(&self) -> LongRules {
+        LongRules {
+            take_profit: Some(0.12),
+            stop_loss: Some(StopLoss::Fixed(0.06)),
+            size_from_equity: true,
+            ..LongRules::default()
+        }
+    }
+    fn indicator_configs(&self) -> Vec<IndicatorConfig> {
+        vec![
+            IndicatorConfig::new("rsi-ema")
+                .data_source("prices")
+                .output_columns(["rsi", "ema-spread"])
+                .minimum_history(22)
+                .execution(IndicatorExecution::Precompute)
+                .calculate(|bars| {
+                    let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
+                    Ok(IndicatorOutputs::from([
+                        ("rsi".into(), rsi(&close, 21)),
+                        ("ema-spread".into(), ema_spread(&close, 1, 10)),
+                    ]))
+                }),
+        ]
+    }
+    fn confluence_cards(&self) -> Vec<ConfluenceScoreConfig> {
+        let rule = |output| IndicatorRule::new("rsi-ema", output);
+        vec![
+            ConfluenceScoreConfig::new("overbought-or-downtrend")
+                .side(SignalSide::CloseLong)
+                .rule(
+                    "overbought",
+                    rule("rsi")
+                        .greater_than_or_equal(70.0)
+                        .group_weight("exit", 1.0),
+                )
+                .rule(
+                    "downtrend",
+                    rule("ema-spread").less_than(0.0).group_weight("exit", 1.0),
+                )
+                .group_threshold("exit", 1.0),
+            ConfluenceScoreConfig::new("oversold-uptrend")
+                .side(SignalSide::OpenLong)
+                .rule(
+                    "oversold",
+                    rule("rsi").less_than(30.0).group_weight("oversold", 1.0),
+                )
+                .rule(
                     "uptrend",
-                )?,
-            ),
-        ]),
-        BTreeMap::from([("oversold".to_owned(), 1.0), ("uptrend".to_owned(), 1.0)]),
-    )?;
-
-    let strategy =
-        ConfluenceScoringStrategy::new("rsi-ema", "BTC", vec![indicators], vec![exit, entry])?
-            .with_position_fraction(0.25)?
-            .with_long_rules(LongRules {
-                take_profit: Some(0.12),
-                stop_loss: Some(StopLoss::Fixed(0.06)),
-                size_from_equity: true,
-                ..LongRules::default()
-            });
-    Ok(strategy)
+                    rule("ema-spread")
+                        .greater_than(0.0)
+                        .group_weight("uptrend", 1.0),
+                )
+                .group_threshold("oversold", 1.0)
+                .group_threshold("uptrend", 1.0),
+        ]
+    }
 }

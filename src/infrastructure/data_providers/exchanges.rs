@@ -8,19 +8,7 @@ use crate::domain::Result;
 use crate::domain::backtesting::{BacktestDateRange, Universe};
 use crate::domain::market_data::{OhlcvBar, OhlcvDataProvider, Ticker, TickerSource};
 
-/// Candle interval requested from a historical market-data vendor.
-#[derive(Clone, Copy, Debug)]
-pub enum BarInterval {
-    Minute,
-    FiveMinutes,
-    FifteenMinutes,
-    ThirtyMinutes,
-    Hour,
-    SixHours,
-    Day,
-    Week,
-    Month,
-}
+pub use crate::domain::models::TimeFrame as BarInterval;
 
 /// Historical REST APIs available without a Python or CCXT runtime.
 pub enum BarVendor {
@@ -187,6 +175,10 @@ impl<T: HttpTransport> VendorOhlcvDataProvider<T> {
 }
 
 impl<T: HttpTransport> OhlcvDataProvider for VendorOhlcvDataProvider<T> {
+    fn time_frame(&self) -> Option<BarInterval> {
+        Some(self.interval)
+    }
+
     fn load_ohlcv(&self, universe: &Universe, range: BacktestDateRange) -> Result<Vec<OhlcvBar>> {
         let mut bars = match &self.vendor {
             BarVendor::Coinbase => self.coinbase(universe, range),

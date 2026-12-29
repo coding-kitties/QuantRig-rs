@@ -29,6 +29,11 @@ impl From<OhlcvBar> for Bar {
 
 /// Generic contract for local, remote-file, and market API providers.
 pub trait OhlcvDataProvider {
+    /// File and in-memory sources may rely on the source declaration for cadence.
+    fn time_frame(&self) -> Option<super::models::TimeFrame> {
+        None
+    }
+
     /// Loads bars for `universe` within the inclusive `range`.
     ///
     /// Results may be unordered; the preparation service sorts and validates them.
@@ -37,6 +42,10 @@ pub trait OhlcvDataProvider {
 }
 
 impl<P: OhlcvDataProvider + ?Sized> OhlcvDataProvider for Box<P> {
+    fn time_frame(&self) -> Option<super::models::TimeFrame> {
+        self.as_ref().time_frame()
+    }
+
     fn load_ohlcv(&self, universe: &Universe, range: BacktestDateRange) -> Result<Vec<OhlcvBar>> {
         self.as_ref().load_ohlcv(universe, range)
     }

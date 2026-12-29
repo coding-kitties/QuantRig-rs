@@ -5,11 +5,17 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use quantrig_rs::app::{BacktestDateRange, BacktestError, Bar, Result, Universe};
 use quantrig_rs::domain::backtesting::DataProvider;
+use quantrig_rs::domain::data_provider::{
+    CustomDataPoint, DataProvider as DatasetProvider, DataSet, DataSource, DataType,
+    MissingDataPolicy, Ticker, TimeFrame,
+};
 use quantrig_rs::domain::market_data::{OhlcvBar, OhlcvDataProvider, TickerSource};
+use quantrig_rs::infrastructure::data_providers::InMemoryDatasetProvider;
 use quantrig_rs::infrastructure::data_providers::{
     BarFileFormat, BarInterval, BarVendor, CoinbaseTickerSource, CsvOhlcvDataProvider,
     HttpTransport, InMemoryOhlcvDataProvider, UrlOhlcvDataProvider, VendorOhlcvDataProvider,
 };
+use quantrig_rs::services::market_data::PreparedMarketDataContext;
 use quantrig_rs::services::market_data::{DataProviderIndex, DataProviderService};
 use url::Url;
 
@@ -23,6 +29,220 @@ fn universe() -> Universe {
 
 fn range(start: i64, end: i64) -> BacktestDateRange {
     BacktestDateRange::new(start, end).unwrap()
+}
+
+fn candle(timestamp: i64) -> OhlcvBar {
+    OhlcvBar {
+        timestamp,
+        open: 10.0,
+        high: 12.0,
+        low: 9.0,
+        close: 11.0,
+        volume: 1.0,
+    }
+}
+
+struct Candles;
+impl DatasetProvider for Candles {
+    fn has_data(&self, source: &DataSource) -> bool {
+        source.time_frame().is_some()
+    }
+    fn get_data(&self, _: &DataSource, _: BacktestDateRange) -> Result<DataSet> {
+        Ok(DataSet::Ohlcv(vec![candle(120), candle(60), candle(0)]))
+    }
+}
+
+#[test]
+fn priority_pin_and_finest_frame_lookup_preserve_pair_and_market() -> Result<()> {
+    let mut catalog = DataProviderIndex::default();
+    catalog.add("backup", 20, Candles)?;
+    catalog.add("first", 1, Candles)?;
+    catalog.add("second", 1, Candles)?;
+    let mut slow = DataSource::for_universe(universe(), TimeFrame::Hour);
+    slow.data_provider_identifier = Some("backup".into());
+    let fast = DataSource::for_universe(universe(), TimeFrame::Minute);
+    let index = catalog.index_data_providers(&[slow.clone(), fast.clone(), fast.clone()])?;
+    assert_eq!(index.get_all().count(), 2);
+    assert_eq!(index.provider_id(&fast.identifier), Some("first"));
+    assert_eq!(index.provider_id(&slow.identifier), Some("backup"));
+    assert_eq!(index.ohlcv("btc", "EUR", None, None), Some(&fast));
+    assert_eq!(
+        index.ohlcv("BTC", "EUR", Some("test"), Some(TimeFrame::Hour)),
+        Some(&slow)
+    );
+    assert!(index.ohlcv("BTC", "USD", None, None).is_none());
+    assert!(index.ohlcv("BTC", "EUR", Some("OTHER"), None).is_none());
+    slow.data_provider_identifier = Some("unknown".into());
+    assert!(catalog.index_data_providers(&[slow]).is_err());
+    Ok(())
+}
+
+#[test]
+fn open_prices_are_visible_before_closes_and_lookback_is_bounded() -> Result<()> {
+    let mut catalog = DataProviderIndex::default();
+    catalog.add("feed", 0, Candles)?;
+    let mut source = DataSource::new("bars", universe(), DataType::Ohlcv(TimeFrame::Minute));
+    source.warmup_window = 2;
+    source.missing_data_policy = MissingDataPolicy::Reject;
+    let index = catalog.index_data_providers(&[source])?;
+    let prepared = DataProviderService::prepare_backtest_data(&index, range(120, 180))?;
+    assert!(prepared.at(59).ohlcv("bars")?.is_empty());
+    assert_eq!(prepared.at(59).ticker_for(&universe())?.last, 10.0);
+    assert_eq!(prepared.at(60).ohlcv("bars")?, [candle(0)]);
+    assert_eq!(prepared.at(119).at(180).ohlcv("bars")?, [candle(0)]);
+    assert_eq!(prepared.at(180).ohlcv("bars")?, [candle(60), candle(120)]);
+    assert_eq!(prepared.at(180).ticker("bars")?.last, 11.0);
+    assert!(DataProviderService::prepare_backtest_data(&index, range(120, 240)).is_err());
+    Ok(())
+}
+
+#[test]
+fn cache_is_range_specific_and_eviction_preserves_borrowers() -> Result<()> {
+    let mut catalog = DataProviderIndex::default();
+    catalog.add("feed", 0, Candles)?;
+    let sources = [DataSource::new(
+        "bars",
+        universe(),
+        DataType::Ohlcv(TimeFrame::Minute),
+    )];
+    let mut cache =
+        PreparedMarketDataContext::new(&catalog, 2 * (size_of::<Bar>() + size_of::<OhlcvBar>()))?;
+    let first = cache.prepare(&sources, range(0, 60))?;
+    cache.prepare(&sources, range(0, 60))?;
+    cache.prepare(&sources, range(60, 120))?;
+    cache.prepare(&sources, range(0, 180))?;
+    assert_eq!(first.at(60).ohlcv("bars")?, [candle(0)]);
+    let stats = cache.stats();
+    assert_eq!(
+        (
+            stats.hits,
+            stats.misses,
+            stats.evictions,
+            stats.admission_rejections
+        ),
+        (1, 3, 1, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn both_engines_share_inputs_and_respect_publication_and_execution_times() -> Result<()> {
+    use quantrig_rs::app::{
+        AppConfig, BacktestMode, BacktestWindow, Signal, Strategy, StrategyData, Study, create_app,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Feed(Rc<Cell<usize>>);
+    impl DatasetProvider for Feed {
+        fn has_data(&self, source: &DataSource) -> bool {
+            source.identifier == "bars"
+        }
+        fn get_data(&self, _: &DataSource, range: BacktestDateRange) -> Result<DataSet> {
+            self.0.set(self.0.get() + 1);
+            assert_eq!(range.start(), 0);
+            Ok(DataSet::Ohlcv(vec![
+                candle(0),
+                candle(60),
+                candle(120),
+                candle(180),
+            ]))
+        }
+    }
+    struct Multi;
+    impl Strategy for Multi {
+        fn name(&self) -> &str {
+            "multi"
+        }
+        fn data_sources(&self) -> Vec<DataSource> {
+            let mut bars = DataSource::new("bars", universe(), DataType::Ohlcv(TimeFrame::Minute));
+            bars.warmup_window = 1;
+            vec![
+                bars,
+                DataSource::new("quotes", universe(), DataType::Ticker),
+                DataSource::new("news", universe(), DataType::Custom),
+            ]
+        }
+        fn generate_signals(&self, _: &[Bar]) -> Result<Vec<Signal>> {
+            panic!("multi-source hook required")
+        }
+        fn generate_signals_with_data(
+            &self,
+            bars: &[Bar],
+            data: StrategyData<'_>,
+        ) -> Result<Vec<Signal>> {
+            let last = bars.last().unwrap().timestamp;
+            assert_eq!(
+                data.at(i64::MAX).custom("news")?.len(),
+                usize::from(last >= 120)
+            );
+            bars.iter()
+                .map(|bar| {
+                    let view = data.at(bar.timestamp);
+                    assert_eq!(view.ohlcv("bars")?, [candle(bar.timestamp - 60)]);
+                    assert_eq!(view.ticker_for(&universe())?.bid, 7.0);
+                    Ok(if view.custom("news")?.is_empty() {
+                        Signal::Hold
+                    } else {
+                        Signal::OpenLong
+                    })
+                })
+                .collect()
+        }
+    }
+
+    let study = Study {
+        name: "multi".into(),
+        universe: universe(),
+        initial_capital: 100.0,
+        window: BacktestWindow {
+            warmup_start: None,
+            train_range: range(60, 180),
+        },
+    };
+    for (backtest_mode, fill_time) in [
+        (BacktestMode::Vector, 120),
+        (BacktestMode::EventDriven, 180),
+    ] {
+        let mut app = create_app(AppConfig {
+            backtest_mode,
+            ..Default::default()
+        });
+        let calls = Rc::new(Cell::new(0));
+        app.register_data_provider("feed", 0, Feed(calls.clone()))?;
+        app.register_data_provider(
+            "ticks",
+            0,
+            InMemoryDatasetProvider::new(
+                "quotes",
+                DataSet::Tickers(vec![Ticker {
+                    timestamp: 60,
+                    bid: 7.0,
+                    ask: 8.0,
+                    last: 7.5,
+                }]),
+            ),
+        )?;
+        app.register_data_provider(
+            "events",
+            0,
+            InMemoryDatasetProvider::new(
+                "news",
+                DataSet::Custom(vec![CustomDataPoint {
+                    timestamp: 30,
+                    available_at: 120,
+                    value: 1.into(),
+                }]),
+            ),
+        )?;
+        let reports = app.run_backtests(&[&Multi, &Multi], &study)?;
+        assert_eq!(calls.get(), 1);
+        for report in reports {
+            assert_eq!(report.fills[0].timestamp, fill_time);
+            assert_eq!(report.equity.len(), 3);
+        }
+    }
+    Ok(())
 }
 
 struct Responses<'a> {

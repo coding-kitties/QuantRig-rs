@@ -1,9 +1,8 @@
-use super::InMemoryTradeRepository;
+use super::InMemoryFillRepository;
 use super::simulation::{ExecutionTiming, run_simulation};
 use crate::domain::Result;
-use crate::domain::backtesting::{BacktestEngine, BacktestResult, Study};
+use crate::domain::backtesting::{BacktestEngine, BacktestResult, RunConfiguration, Study};
 use crate::domain::models::Bar;
-use crate::services::trading::TradingSession;
 use crate::strategies::Strategy;
 
 /// A single-position engine that evaluates strategies in chronological order.
@@ -17,13 +16,17 @@ pub struct EventBacktestEngine;
 
 impl BacktestEngine for EventBacktestEngine {
     fn run(&self, study: &Study, strategy: &dyn Strategy, bars: &[Bar]) -> Result<BacktestResult> {
-        run_simulation(
-            ExecutionTiming::NextClose,
-            study,
-            strategy,
-            bars,
-            |study| TradingSession::new(&study.universe.trading_symbol, study.initial_capital),
-            || Box::<InMemoryTradeRepository>::default(),
-        )
+        self.run_configured(study.into(), strategy, bars)
+    }
+
+    fn run_configured(
+        &self,
+        config: RunConfiguration<'_>,
+        strategy: &dyn Strategy,
+        bars: &[Bar],
+    ) -> Result<BacktestResult> {
+        run_simulation(ExecutionTiming::NextClose, config, strategy, bars, || {
+            Box::<InMemoryFillRepository>::default()
+        })
     }
 }

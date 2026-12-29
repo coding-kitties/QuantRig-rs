@@ -1,7 +1,7 @@
 use quantrig_rs::app::{
-    AppContainer, BacktestDateRange, BacktestError, BacktestResult, BacktestWindow, Backtester,
-    BacktestingModule, Bar, Fill, LongRules, Result, Signal, StopLoss, Strategy, Study,
-    TradeRepository, Universe,
+    AppContainer, BacktestDateRange, BacktestError, BacktestMode, BacktestResult, BacktestWindow,
+    Backtester, BacktestingModule, Bar, Fill, LongRules, Result, RunConfiguration, Signal,
+    SnapshotInterval, StopLoss, Strategy, Study, TradeRepository, Universe,
 };
 use quantrig_rs::domain::backtesting::BacktestEngine;
 use quantrig_rs::infrastructure::data_providers::{
@@ -151,6 +151,99 @@ fn candle(bar: Bar) -> OhlcvBar {
     }
 }
 
+fn snapshot_values(report: &BacktestResult) -> Vec<(i64, f64)> {
+    report
+        .portfolio_snapshots
+        .iter()
+        .map(|snapshot| (snapshot.created_at, snapshot.total_value))
+        .collect()
+}
+
+#[test]
+fn app_selects_daily_or_settled_fill_snapshots_per_run() {
+    let mut study = study();
+    study.window.train_range = BacktestDateRange::new(3, 172_810).unwrap();
+    let mut app = create_app(AppConfig::default());
+    let bars = [
+        (2, 2.0),
+        (3, 4.0),
+        (4, 2.0),
+        (86_399, 5.0),
+        (86_400, 6.0),
+        (86_410, 8.0),
+        (172_802, 7.0),
+    ];
+    app.add_data_provider(InMemoryOhlcvDataProvider::new(
+        bars.map(|(time, price)| candle(Bar::from_close(time, price)))
+            .to_vec(),
+    ))
+    .unwrap();
+
+    let transactions = app
+        .run_backtest(
+            &RisingClose,
+            RunConfiguration {
+                study: &study,
+                snapshot_interval: SnapshotInterval::EveryTransaction,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        snapshot_values(&transactions),
+        [(3, 100.0), (4, 50.0), (86_399, 50.0), (172_802, 70.0)]
+    );
+    assert!(
+        transactions
+            .position_snapshots
+            .iter()
+            .any(|snapshot| snapshot.created_at == 3 && snapshot.symbol == "BTC")
+    );
+    let daily = app.run_backtest(&RisingClose, &study).unwrap();
+    assert_eq!(
+        snapshot_values(&daily),
+        [(86_399, 50.0), (86_410, 80.0), (172_802, 70.0)]
+    );
+    assert_eq!(daily.fills, transactions.fills);
+    assert_eq!(daily.equity, transactions.equity);
+}
+
+#[test]
+fn event_snapshots_follow_execution_and_exclude_warmup() {
+    let study = study();
+    let mut app = create_app(AppConfig {
+        backtest_mode: BacktestMode::EventDriven,
+        ..AppConfig::default()
+    });
+    app.add_data_provider(InMemoryOhlcvDataProvider::new(vec![
+        candle(Bar::from_close(2, 2.0)),
+        candle(Bar::from_close(3, 4.0)),
+        candle(Bar::from_close(4, 5.0)),
+        candle(Bar::from_close(5, 3.0)),
+        candle(Bar::from_close(6, 4.0)),
+    ]))
+    .unwrap();
+    let config = |snapshot_interval| RunConfiguration {
+        study: &study,
+        snapshot_interval,
+    };
+    let transactions = app
+        .run_backtest(&RisingClose, config(SnapshotInterval::EveryTransaction))
+        .unwrap();
+    assert_eq!(snapshot_values(&transactions), [(4, 100.0), (6, 80.0)]);
+    let reports = app
+        .run_backtests(
+            &[&RisingClose, &RisingClose],
+            config(SnapshotInterval::StrategyIteration),
+        )
+        .unwrap();
+    for report in reports {
+        assert_eq!(
+            snapshot_values(&report),
+            [(3, 100.0), (4, 100.0), (5, 60.0), (6, 80.0)]
+        );
+    }
+}
+
 #[test]
 fn app_requires_a_provider_and_rejects_replacing_it() {
     let mut app = create_app(AppConfig::default());
@@ -184,6 +277,8 @@ fn app_container_resolves_a_replacement_engine() {
                 study_name: study.name.clone(),
                 strategy_name: strategy.name().into(),
                 fills: Vec::new(),
+                portfolio_snapshots: Vec::new(),
+                position_snapshots: Vec::new(),
                 equity: Vec::new(),
                 final_equity: bars[0].close,
                 decision_traces: Vec::new(),

@@ -2,9 +2,9 @@ use crate::domain::Result;
 use crate::domain::backtesting::{Fill, TradeRepository};
 
 #[derive(Default)]
-pub(crate) struct InMemoryTradeRepository(Vec<Fill>);
+pub(crate) struct InMemoryFillRepository(Vec<Fill>);
 
-impl TradeRepository for InMemoryTradeRepository {
+impl TradeRepository for InMemoryFillRepository {
     fn record(&mut self, fill: Fill) -> Result<()> {
         self.0.push(fill);
         Ok(())

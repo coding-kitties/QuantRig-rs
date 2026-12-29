@@ -11,11 +11,25 @@ use super::{
     DecisionTrace, GateDecision, GroupScore, IndicatorValue, LongRules, RuleDecision, ScalingRules,
     Signal, SignalIntent, SignalSeries, SignalSide, Strategy, StrategyContext,
 };
-use crate::domain::{BacktestError, Result, models::Bar};
+use crate::domain::{
+    BacktestError, Result,
+    models::{Bar, DataSource},
+};
 
 /// Named output series from one indicator, each aligned one-to-one with the input bars.
 pub type IndicatorOutputs = BTreeMap<String, Vec<f64>>;
 type IndicatorCalculator = dyn Fn(&[Bar]) -> Result<IndicatorOutputs> + Send + Sync + 'static;
+type IndicatorValues = BTreeMap<String, Arc<IndicatorOutputs>>;
+
+mod definition;
+pub use definition::{ConfluenceScoringStrategy, PositionSize, Schedule};
+
+/// Precomputed callbacks must be causal: each row may use only its own prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndicatorExecution {
+    Precompute,
+    PerBar,
+}
 
 /// A named indicator calculator and its minimum warm-up requirement.
 #[derive(Clone)]
@@ -23,10 +37,52 @@ pub struct IndicatorConfig {
     pub id: String,
     /// Earliest number of observed bars at which a rule may use the outputs.
     pub minimum_history: usize,
-    calculate: Arc<IndicatorCalculator>,
+    calculate: Option<Arc<IndicatorCalculator>>,
+    source: Option<String>,
+    columns: Vec<String>,
+    execution: IndicatorExecution,
 }
 
 impl IndicatorConfig {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            minimum_history: 1,
+            calculate: None,
+            source: None,
+            columns: Vec::new(),
+            execution: IndicatorExecution::PerBar,
+        }
+    }
+
+    pub fn data_source(mut self, id: impl Into<String>) -> Self {
+        self.source = Some(id.into());
+        self
+    }
+
+    pub fn calculate(
+        mut self,
+        callback: impl Fn(&[Bar]) -> Result<IndicatorOutputs> + Send + Sync + 'static,
+    ) -> Self {
+        self.calculate = Some(Arc::new(callback));
+        self
+    }
+
+    pub fn output_columns(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.columns = columns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn minimum_history(mut self, count: usize) -> Self {
+        self.minimum_history = count;
+        self
+    }
+
+    pub fn execution(mut self, execution: IndicatorExecution) -> Self {
+        self.execution = execution;
+        self
+    }
+
     /// Registers a calculator under `id`.
     ///
     /// # Arguments
@@ -43,7 +99,7 @@ impl IndicatorConfig {
     /// # Errors
     /// Rejects a blank identifier or zero minimum history. Output names and
     /// lengths are checked later when the callback runs.
-    pub fn new(
+    pub fn from_parts(
         id: impl Into<String>,
         minimum_history: usize,
         calculate: impl Fn(&[Bar]) -> Result<IndicatorOutputs> + Send + Sync + 'static,
@@ -54,16 +110,19 @@ impl IndicatorConfig {
                 "indicator id and minimum history must be non-empty",
             ));
         }
-        Ok(Self {
-            id,
-            minimum_history,
-            calculate: Arc::new(calculate),
-        })
+        Ok(Self::new(id)
+            .minimum_history(minimum_history)
+            .calculate(calculate))
     }
 
     fn evaluate(&self, bars: &[Bar]) -> Result<IndicatorOutputs> {
-        let outputs = (self.calculate)(bars)?;
+        let calculate = self
+            .calculate
+            .as_ref()
+            .ok_or(BacktestError::InvalidInput("missing indicator calculator"))?;
+        let outputs = calculate(bars)?;
         if outputs.is_empty()
+            || self.columns.iter().any(|name| !outputs.contains_key(name))
             || outputs
                 .iter()
                 .any(|(name, values)| name.trim().is_empty() || values.len() != bars.len())
@@ -186,6 +245,47 @@ pub struct IndicatorRule {
 }
 
 impl IndicatorRule {
+    /// A positive output is a match unless a different comparison is specified.
+    pub fn new(indicator_id: impl Into<String>, output: impl Into<String>) -> Self {
+        Self {
+            indicator_id: indicator_id.into(),
+            output: output.into(),
+            threshold: 0.0,
+            comparison: Comparison::GreaterThan,
+            group_weights: BTreeMap::new(),
+            lookback_period: 1,
+            lookback_scope: LookbackScope::Market,
+            lower_bound: None,
+            upper_bound: None,
+            initial_delay: 0,
+            initial_delay_mode: DelayMode::Continuous,
+        }
+    }
+
+    pub fn compare(mut self, comparison: Comparison, threshold: f64) -> Self {
+        self.comparison = comparison;
+        self.threshold = threshold;
+        self
+    }
+
+    pub fn greater_than(self, threshold: f64) -> Self {
+        self.compare(Comparison::GreaterThan, threshold)
+    }
+    pub fn less_than(self, threshold: f64) -> Self {
+        self.compare(Comparison::LessThan, threshold)
+    }
+    pub fn greater_than_or_equal(self, threshold: f64) -> Self {
+        self.compare(Comparison::GreaterThanOrEqual, threshold)
+    }
+    pub fn less_than_or_equal(self, threshold: f64) -> Self {
+        self.compare(Comparison::LessThanOrEqual, threshold)
+    }
+
+    pub fn group_weight(mut self, name: impl Into<String>, weight: f64) -> Self {
+        self.group_weights.insert(name.into(), weight);
+        self
+    }
+
     /// Creates a rule with a one-bar market lookback, no bounds, and no delay.
     ///
     /// # Arguments
@@ -200,7 +300,7 @@ impl IndicatorRule {
     ///
     /// # Errors
     /// Rejects blank identifiers or group names and non-finite numeric settings.
-    pub fn new(
+    pub fn from_parts(
         indicator_id: impl Into<String>,
         output: impl Into<String>,
         threshold: f64,
@@ -208,17 +308,10 @@ impl IndicatorRule {
         group_weights: BTreeMap<String, f64>,
     ) -> Result<Self> {
         let rule = Self {
-            indicator_id: indicator_id.into(),
-            output: output.into(),
             threshold,
             comparison,
             group_weights,
-            lookback_period: 1,
-            lookback_scope: LookbackScope::Market,
-            lower_bound: None,
-            upper_bound: None,
-            initial_delay: 0,
-            initial_delay_mode: DelayMode::Continuous,
+            ..Self::new(indicator_id, output)
         };
         rule.validate()?;
         Ok(rule)
@@ -303,6 +396,39 @@ pub struct ConfluenceScoreConfig {
 }
 
 impl ConfluenceScoreConfig {
+    /// Start a long-entry card. Use `side` for another action.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            side: SignalSide::OpenLong,
+            scale_in_stage: None,
+            rules: BTreeMap::new(),
+            group_aggregation: BTreeMap::new(),
+            group_thresholds: BTreeMap::new(),
+            override_triggers: None,
+            requirements: Vec::new(),
+            vetoes: Vec::new(),
+            initial_delay: 0,
+            initial_delay_mode: DelayMode::Continuous,
+            readiness_policy: ReadinessPolicy::AllRules,
+        }
+    }
+
+    pub fn side(mut self, side: SignalSide) -> Self {
+        self.side = side;
+        self
+    }
+
+    pub fn rule(mut self, name: impl Into<String>, rule: IndicatorRule) -> Self {
+        self.rules.insert(name.into(), rule);
+        self
+    }
+
+    pub fn group_threshold(mut self, group: impl Into<String>, threshold: f64) -> Self {
+        self.group_thresholds.insert(group.into(), threshold);
+        self
+    }
+
     /// Creates a score card for an action other than `ScaleIn`.
     ///
     /// # Arguments
@@ -317,25 +443,17 @@ impl ConfluenceScoreConfig {
     /// # Errors
     /// Rejects invalid rules, missing or unreachable group thresholds, a blank
     /// identifier, or `ScaleIn` without a stage. Use [`Self::scale_in`] for that action.
-    pub fn new(
+    pub fn from_parts(
         id: impl Into<String>,
         side: SignalSide,
         rules: BTreeMap<String, IndicatorRule>,
         group_thresholds: BTreeMap<String, f64>,
     ) -> Result<Self> {
         let card = Self {
-            id: id.into(),
             side,
-            scale_in_stage: None,
             rules,
-            group_aggregation: BTreeMap::new(),
             group_thresholds,
-            override_triggers: None,
-            requirements: Vec::new(),
-            vetoes: Vec::new(),
-            initial_delay: 0,
-            initial_delay_mode: DelayMode::Continuous,
-            readiness_policy: ReadinessPolicy::AllRules,
+            ..Self::new(id)
         };
         card.validate()?;
         Ok(card)
@@ -350,7 +468,7 @@ impl ConfluenceScoreConfig {
     /// - `group_thresholds`: Minimum scores for the normal path.
     ///
     /// # Returns
-    /// A scale-in card with the same scoring defaults as [`Self::new`].
+    /// A scale-in card with the same scoring defaults as [`Self::from_parts`].
     ///
     /// # Errors
     /// Rejects invalid rules, missing or unreachable group thresholds, or a
@@ -362,18 +480,11 @@ impl ConfluenceScoreConfig {
         group_thresholds: BTreeMap<String, f64>,
     ) -> Result<Self> {
         let card = Self {
-            id: id.into(),
             side: SignalSide::ScaleIn,
             scale_in_stage: Some(stage),
             rules,
-            group_aggregation: BTreeMap::new(),
             group_thresholds,
-            override_triggers: None,
-            requirements: Vec::new(),
-            vetoes: Vec::new(),
-            initial_delay: 0,
-            initial_delay_mode: DelayMode::Continuous,
-            readiness_policy: ReadinessPolicy::AllRules,
+            ..Self::new(id)
         };
         card.validate()?;
         Ok(card)
@@ -477,9 +588,11 @@ impl ConfluenceScoreConfig {
 /// Contextual evaluation uses prior fills to select eligible cards. It also
 /// records decisions for diagnostics and keeps delay state across bars.
 #[derive(Clone, Debug)]
-pub struct ConfluenceScoringStrategy {
+pub struct ConfluenceScoringEngine {
     name: String,
     symbol: String,
+    sources: Vec<DataSource>,
+    precomputed: IndicatorValues,
     indicators: Vec<IndicatorConfig>,
     cards: Vec<ConfluenceScoreConfig>,
     position_fraction: f64,
@@ -489,7 +602,7 @@ pub struct ConfluenceScoringStrategy {
     delay_states: RefCell<BTreeMap<String, DelayState>>,
 }
 
-impl ConfluenceScoringStrategy {
+impl ConfluenceScoringEngine {
     /// Assembles a scoring strategy from reusable calculators and score cards.
     ///
     /// # Arguments
@@ -515,6 +628,8 @@ impl ConfluenceScoringStrategy {
         let strategy = Self {
             name: name.into(),
             symbol: symbol.into(),
+            sources: Vec::new(),
+            precomputed: BTreeMap::new(),
             indicators,
             cards,
             position_fraction: 1.0,
@@ -622,6 +737,18 @@ impl ConfluenceScoringStrategy {
         if indicator_ids.len() != self.indicators.len() {
             return Err(BacktestError::InvalidInput("duplicate indicator id"));
         }
+        for config in &self.indicators {
+            if config.id.trim().is_empty()
+                || config.minimum_history == 0
+                || config.calculate.is_none()
+                || config.columns.iter().any(|c| c.trim().is_empty())
+                || config.columns.iter().collect::<BTreeSet<_>>().len() != config.columns.len()
+            {
+                return Err(BacktestError::InvalidInput(
+                    "invalid indicator configuration",
+                ));
+            }
+        }
         let mut card_ids = BTreeSet::new();
         let mut actions = BTreeSet::new();
         for card in &self.cards {
@@ -639,6 +766,15 @@ impl ConfluenceScoringStrategy {
                 if !indicator_ids.contains(rule.indicator_id.as_str()) {
                     return Err(BacktestError::InvalidInput(
                         "confluence rule references an unknown indicator",
+                    ));
+                }
+                if self.indicators.iter().any(|i| {
+                    i.id == rule.indicator_id
+                        && !i.columns.is_empty()
+                        && !i.columns.contains(&rule.output)
+                }) {
+                    return Err(BacktestError::InvalidInput(
+                        "rule references an undeclared indicator output",
                     ));
                 }
             }
@@ -667,10 +803,16 @@ impl ConfluenceScoringStrategy {
         Ok(())
     }
 
-    fn evaluate_indicators(&self, bars: &[Bar]) -> Result<BTreeMap<String, IndicatorOutputs>> {
+    fn evaluate_indicators(&self, bars: &[Bar]) -> Result<IndicatorValues> {
         self.indicators
             .iter()
-            .map(|config| Ok((config.id.clone(), config.evaluate(bars)?)))
+            .map(|config| {
+                let outputs = match self.precomputed.get(&config.id) {
+                    Some(outputs) => outputs.clone(),
+                    None => Arc::new(config.evaluate(bars)?),
+                };
+                Ok((config.id.clone(), outputs))
+            })
             .collect()
     }
 
@@ -681,7 +823,7 @@ impl ConfluenceScoringStrategy {
     fn evaluate_card(
         &self,
         card: &ConfluenceScoreConfig,
-        values: &BTreeMap<String, IndicatorOutputs>,
+        values: &IndicatorValues,
         index: usize,
         position_start: Option<usize>,
         delay_states: &mut BTreeMap<String, DelayState>,
@@ -705,7 +847,13 @@ impl ConfluenceScoringStrategy {
                 .iter()
                 .find(|config| config.id == rule.indicator_id)
                 .ok_or(BacktestError::InvalidInput("missing configured indicator"))?;
-            let output_ready = index + 1 >= config.minimum_history;
+            // Secondary series already mask their own warm-up before alignment.
+            let secondary = self
+                .sources
+                .first()
+                .zip(config.source.as_ref())
+                .is_some_and(|(primary, id)| primary.identifier != *id);
+            let output_ready = secondary || index + 1 >= config.minimum_history;
             let raw_match = output_ready
                 .then(|| rule.matches(series, index, position_start))
                 .flatten();
@@ -891,7 +1039,11 @@ impl ConfluenceScoringStrategy {
     }
 }
 
-impl Strategy for ConfluenceScoringStrategy {
+impl Strategy for ConfluenceScoringEngine {
+    fn data_sources(&self) -> Vec<DataSource> {
+        self.sources.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

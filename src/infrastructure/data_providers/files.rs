@@ -79,19 +79,15 @@ pub struct InMemoryOhlcvDataProvider(Vec<OhlcvBar>);
 
 impl InMemoryOhlcvDataProvider {
     /// Moves `bars` into this source without copying them.
-    pub fn new(bars: Vec<OhlcvBar>) -> Self {
+    pub fn new(mut bars: Vec<OhlcvBar>) -> Self {
+        bars.sort_unstable_by_key(|bar| bar.timestamp);
         Self(bars)
     }
 }
 
 impl OhlcvDataProvider for InMemoryOhlcvDataProvider {
     fn load_ohlcv(&self, _: &Universe, range: BacktestDateRange) -> Result<Vec<OhlcvBar>> {
-        Ok(self
-            .0
-            .iter()
-            .copied()
-            .filter(|bar| (range.start()..=range.end()).contains(&bar.timestamp))
-            .collect())
+        Ok(super::indexed_range(&self.0, range, |bar| bar.timestamp))
     }
 }
 

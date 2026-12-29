@@ -1,6 +1,11 @@
 //! Loads and prepares reusable historical market data for backtests.
 
-use std::collections::BTreeMap;
+mod cache;
+mod index;
+mod prepared;
+pub use cache::{PreparedMarketDataContext, PreparedMarketDataStats};
+pub use index::{DataProviderIndex, IndexedProviders};
+pub use prepared::{PreparedData, StrategyData};
 
 use crate::domain::backtesting::{BacktestDateRange, DataProvider, Universe};
 use crate::domain::market_data::{OhlcvBar, OhlcvDataProvider, Ticker};
@@ -9,43 +14,6 @@ use crate::domain::{BacktestError, Result};
 
 /// Loads and validates historical bars without coupling the engine to I/O.
 pub struct DataProviderService;
-
-/// Register named sources when several datasets are used by one application.
-#[derive(Default)]
-pub struct DataProviderIndex<'a> {
-    sources: BTreeMap<String, Box<dyn OhlcvDataProvider + 'a>>,
-}
-
-impl<'a> DataProviderIndex<'a> {
-    /// Registers a source under `id`. Empty and duplicate IDs are rejected.
-    pub fn register(
-        &mut self,
-        id: impl Into<String>,
-        source: impl OhlcvDataProvider + 'a,
-    ) -> Result<()> {
-        let id = id.into();
-        if id.trim().is_empty() || self.sources.contains_key(&id) {
-            return Err(BacktestError::InvalidInput(
-                "market data source ID must be nonblank and unique",
-            ));
-        }
-        self.sources.insert(id, Box::new(source));
-        Ok(())
-    }
-
-    /// Prepares a dataset from a registered source, or reports an unknown `id`.
-    pub fn prepare(
-        &self,
-        id: &str,
-        universe: &Universe,
-        range: BacktestDateRange,
-    ) -> Result<PreparedMarketData> {
-        let source = self.sources.get(id).ok_or_else(|| {
-            BacktestError::MarketData(format!("unknown market data source {id:?}"))
-        })?;
-        DataProviderService::prepare(source.as_ref(), universe, range)
-    }
-}
 
 impl DataProviderService {
     /// Loads `source` once for `universe` and `range`. Choose a start earlier
@@ -58,7 +26,14 @@ impl DataProviderService {
         universe: &Universe,
         range: BacktestDateRange,
     ) -> Result<PreparedMarketData> {
-        let mut bars = source.load_ohlcv(universe, range)?;
+        Self::validate(source.load_ohlcv(universe, range)?, universe, range)
+    }
+
+    fn validate(
+        mut bars: Vec<OhlcvBar>,
+        universe: &Universe,
+        range: BacktestDateRange,
+    ) -> Result<PreparedMarketData> {
         bars.retain(|bar| (range.start()..=range.end()).contains(&bar.timestamp));
         if bars.is_empty() {
             return Err(BacktestError::NoData);

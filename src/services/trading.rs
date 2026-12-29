@@ -1,108 +1,19 @@
-//! Run-local order, trade, and position services for simulated execution.
+//! Portfolio-scoped services sharing a transactional repository provider.
 
 mod orders;
+mod portfolios;
 mod positions;
+mod snapshots;
 mod trades;
 
 pub use orders::OrderService;
+pub use portfolios::{OrderCostOverview, PortfolioService};
 pub use positions::PositionService;
+pub use snapshots::{PortfolioSnapshotService, PositionSnapshotService};
 pub use trades::TradeService;
 
-use std::path::Path;
-
 use crate::domain::backtesting::{Fill, TradeRepository};
-use crate::domain::models::Portfolio;
-use crate::domain::repositories::{
-    OrderRepository, PortfolioRepository, PositionRepository, TradeLotRepository,
-};
 use crate::domain::{BacktestError, Result};
-use crate::infrastructure::repositories::trading::TradingRepository;
-
-/// A single simulation portfolio and its run-local accounting services.
-pub struct TradingSession {
-    repository: TradingRepository,
-}
-
-impl TradingSession {
-    /// Creates an empty session funded with `initial_cash` in `trading_symbol`.
-    ///
-    /// Returns an error if the symbol is blank or cash is not finite and positive.
-    pub fn new(trading_symbol: impl Into<String>, initial_cash: f64) -> Result<Self> {
-        Ok(Self {
-            repository: TradingRepository::new(Self::initial_portfolio(
-                trading_symbol,
-                initial_cash,
-            )?),
-        })
-    }
-
-    /// Creates or reopens a single trading session in the SQLite file at `path`.
-    ///
-    /// The quote symbol and initial cash must match when reopening. Storage errors
-    /// leave the current order transition unapplied.
-    pub fn open_sqlite(
-        path: impl AsRef<Path>,
-        trading_symbol: impl Into<String>,
-        initial_cash: f64,
-    ) -> Result<Self> {
-        Ok(Self {
-            repository: TradingRepository::open(
-                path.as_ref(),
-                Self::initial_portfolio(trading_symbol, initial_cash)?,
-            )?,
-        })
-    }
-
-    fn initial_portfolio(
-        trading_symbol: impl Into<String>,
-        initial_cash: f64,
-    ) -> Result<Portfolio> {
-        let trading_symbol = trading_symbol.into();
-        if trading_symbol.trim().is_empty() || !positive(initial_cash) {
-            return Err(BacktestError::InvalidInput(
-                "portfolio requires a quote symbol and finite positive initial cash",
-            ));
-        }
-        Ok(Portfolio {
-            trading_symbol,
-            initial_cash,
-            available_cash: initial_cash,
-            reserved_cash: 0.0,
-            realized_pnl: 0.0,
-            fees: 0.0,
-        })
-    }
-
-    /// Returns current portfolio cash, fees, and realized P&L.
-    pub fn portfolio(&self) -> &Portfolio {
-        self.repository.portfolio()
-    }
-
-    /// Returns read-only access to the session's repositories.
-    ///
-    /// Mutations go through the order service so related records change together.
-    pub fn repositories(
-        &self,
-    ) -> &(impl OrderRepository + PortfolioRepository + PositionRepository + TradeLotRepository)
-    {
-        &self.repository
-    }
-
-    /// Returns the service that controls order and settlement transitions.
-    pub fn orders(&mut self) -> OrderService<'_> {
-        OrderService::new(&mut self.repository)
-    }
-
-    /// Returns a read-only position service over the current ledger.
-    pub fn positions(&self) -> PositionService<'_> {
-        PositionService::new(&self.repository)
-    }
-
-    /// Returns a read-only trade service over the current ledger.
-    pub fn trades(&self) -> TradeService<'_> {
-        TradeService::new(&self.repository)
-    }
-}
 
 /// Records the engine's strategy-facing execution report.
 pub(crate) struct FillRecorder {

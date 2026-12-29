@@ -1,52 +1,90 @@
-use std::collections::BTreeMap;
-
 use quantrig_rs::app::{
-    Comparison, ConfluenceScoreConfig, ConfluenceScoringStrategy, IndicatorConfig, IndicatorRule,
-    Result, SignalSide,
+    BacktestError, Bar, ConfluenceScoreConfig, ConfluenceScoringStrategy, DataSource,
+    IndicatorConfig, IndicatorExecution, IndicatorOutputs, IndicatorRule, PositionSize, Result,
+    Schedule, SignalSide,
 };
 
-use super::indicators::ema_spread;
+use super::{Market, indicators::ema_spread};
 
-pub fn build() -> Result<ConfluenceScoringStrategy> {
-    let crossovers = IndicatorConfig::new("ema-crossovers", 51, |bars| {
-        let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
-        let spread = ema_spread(&close, 20, 50);
-        let mut crossed_above = vec![0.0; bars.len()];
-        let mut crossed_below = vec![0.0; bars.len()];
-        for index in 1..bars.len() {
-            crossed_above[index] = f64::from(spread[index - 1] < 0.0 && spread[index] > 0.0);
-            crossed_below[index] = f64::from(spread[index - 1] > 0.0 && spread[index] < 0.0);
+pub struct EmaCrossoverStrategy {
+    pub market: Market,
+    pub fast_period: usize,
+    pub slow_period: usize,
+}
+
+impl Default for EmaCrossoverStrategy {
+    fn default() -> Self {
+        Self {
+            market: Market::default(),
+            fast_period: 20,
+            slow_period: 50,
         }
-        Ok(BTreeMap::from([
-            ("crossed-above".to_owned(), crossed_above),
-            ("crossed-below".to_owned(), crossed_below),
-        ]))
-    })?;
+    }
+}
 
-    let card = |id, side, output| {
-        let rule = IndicatorRule::new(
-            "ema-crossovers",
-            output,
-            1.0,
-            Comparison::GreaterThanOrEqual,
-            BTreeMap::from([("crossover".to_owned(), 1.0)]),
-        )?;
-        ConfluenceScoreConfig::new(
-            id,
-            side,
-            BTreeMap::from([("cross".to_owned(), rule)]),
-            BTreeMap::from([("crossover".to_owned(), 1.0)]),
-        )
-    };
+impl EmaCrossoverStrategy {
+    fn prepare(&self) -> impl Fn(&[Bar]) -> Result<IndicatorOutputs> + 'static {
+        let (fast, slow) = (self.fast_period, self.slow_period);
+        move |bars| {
+            if fast == 0 || fast >= slow {
+                return Err(BacktestError::InvalidInput(
+                    "expected 0 < fast EMA < slow EMA",
+                ));
+            }
+            let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
+            let spread = ema_spread(&close, fast, slow);
+            let mut above = vec![0.0; bars.len()];
+            let mut below = vec![0.0; bars.len()];
+            for index in 1..bars.len() {
+                above[index] = f64::from(spread[index - 1] < 0.0 && spread[index] > 0.0);
+                below[index] = f64::from(spread[index - 1] > 0.0 && spread[index] < 0.0);
+            }
+            Ok(IndicatorOutputs::from([
+                ("crossed-above".into(), above),
+                ("crossed-below".into(), below),
+            ]))
+        }
+    }
+}
 
-    let strategy = ConfluenceScoringStrategy::new(
-        "ema-crossover",
-        "BTC",
-        vec![crossovers],
+impl ConfluenceScoringStrategy for EmaCrossoverStrategy {
+    fn algorithm_id(&self) -> &str {
+        "ema-crossover"
+    }
+    fn schedule(&self) -> Schedule {
+        Schedule::every(self.market.frame)
+    }
+    fn data_sources(&self) -> Vec<DataSource> {
+        vec![self.market.prices(self.slow_period.saturating_add(10))]
+    }
+    fn position_sizes(&self) -> Vec<PositionSize> {
+        vec![PositionSize::percentage(&self.market.universe.symbol, 20.0)]
+    }
+    fn indicator_configs(&self) -> Vec<IndicatorConfig> {
         vec![
-            card("bearish-crossover", SignalSide::CloseLong, "crossed-below")?,
-            card("bullish-crossover", SignalSide::OpenLong, "crossed-above")?,
-        ],
-    )?;
-    strategy.with_position_fraction(0.20)
+            IndicatorConfig::new("ema-crossovers")
+                .data_source("prices")
+                .calculate(self.prepare())
+                .output_columns(["crossed-above", "crossed-below"])
+                .minimum_history(self.slow_period.saturating_add(1))
+                .execution(IndicatorExecution::Precompute),
+        ]
+    }
+    fn confluence_cards(&self) -> Vec<ConfluenceScoreConfig> {
+        let card = |id, side, output| {
+            ConfluenceScoreConfig::new(id)
+                .side(side)
+                .rule(
+                    "cross",
+                    IndicatorRule::new("ema-crossovers", output)
+                        .greater_than(0.0)
+                        .group_weight("crossover", 1.0),
+                )
+                .group_threshold("crossover", 1.0)
+        };
+        vec![
+            card("bearish-crossover", SignalSide::CloseLong, "crossed-below"),
+            card("bullish-crossover", SignalSide::OpenLong, "crossed-above"),
+        ]
+    }
 }

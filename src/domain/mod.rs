@@ -1,6 +1,7 @@
 //! Shared backtesting contracts, market data, and errors.
 
 pub mod backtesting;
+pub mod data_provider;
 pub mod market_data;
 pub mod models;
 pub mod repositories;
@@ -20,7 +21,7 @@ pub enum BacktestError {
     InvalidAccountValue,
     /// A run's trade repository could not record or return fills.
     TradeStorage(String),
-    /// A trading session could not read or atomically persist its accounting state.
+    /// A repository could not read or atomically persist its accounting state.
     TradingStorage(String),
     /// Historical market data could not be fetched or decoded.
     MarketData(String),

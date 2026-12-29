@@ -3,12 +3,14 @@
 pub mod confluence_scoring;
 
 pub use confluence_scoring::{
-    Comparison, ConfluenceScoreConfig, ConfluenceScoringStrategy, DelayMode, GroupAggregation,
-    IndicatorConfig, IndicatorOutputs, IndicatorRule, LookbackScope, ReadinessPolicy,
-    ScoreExpression,
+    Comparison, ConfluenceScoreConfig, ConfluenceScoringEngine, ConfluenceScoringStrategy,
+    DelayMode, GroupAggregation, IndicatorConfig, IndicatorExecution, IndicatorOutputs,
+    IndicatorRule, LookbackScope, PositionSize, ReadinessPolicy, Schedule, ScoreExpression,
 };
 
+use crate::domain::models::DataSource;
 use crate::domain::{Result, models::Bar};
+use crate::services::market_data::StrategyData;
 
 /// A batch strategy's action for a bar, including `Hold` for no action.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +124,36 @@ pub struct SignalSeries {
 
 /// Supplies batch signals or position-aware intents to a backtest engine.
 pub trait Strategy {
+    /// Declarative strategies are compiled once per run, before data is fetched.
+    fn confluence_definition(&self) -> Option<&dyn ConfluenceScoringStrategy> {
+        None
+    }
+
+    /// Historical inputs in addition to the single execution instrument.
+    fn data_sources(&self) -> Vec<DataSource> {
+        Vec::new()
+    }
+
+    /// In a vector run, use `data.at(bar.timestamp)` for each signal. Event runs
+    /// additionally cap all reads at the last bar visible to the engine.
+    fn generate_signals_with_data(
+        &self,
+        bars: &[Bar],
+        _data: StrategyData<'_>,
+    ) -> Result<Vec<Signal>> {
+        self.generate_signals(bars)
+    }
+
+    /// Contextual strategies receive only observations available at this decision.
+    fn generate_intents_with_data(
+        &self,
+        bars: &[Bar],
+        context: &StrategyContext,
+        _data: StrategyData<'_>,
+    ) -> Result<Vec<SignalIntent>> {
+        self.generate_intents(bars, context)
+    }
+
     /// Returns the strategy label used in results and default intent sources.
     fn name(&self) -> &str;
 

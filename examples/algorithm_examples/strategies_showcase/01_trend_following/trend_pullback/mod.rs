@@ -1,132 +1,132 @@
-use std::collections::BTreeMap;
-
 use quantrig_rs::app::{
-    Comparison, ConfluenceScoreConfig, ConfluenceScoringStrategy, IndicatorConfig, IndicatorRule,
-    LongRules, Result, SignalSide, StopLoss,
+    Bar, ConfluenceScoreConfig, ConfluenceScoringStrategy, DataSource, IndicatorConfig,
+    IndicatorExecution, IndicatorOutputs, IndicatorRule, LongRules, PositionSize, Result, Schedule,
+    SignalSide, StopLoss,
 };
 
-use super::indicators::{atr_percent, ema_spread, lower_band_distance, macd_histogram, rsi};
+use super::{
+    Market,
+    indicators::{atr_percent, ema_spread, lower_band_distance, macd_histogram, rsi},
+};
 
-fn rule(
-    output: &str,
-    threshold: f64,
-    comparison: Comparison,
-    group: &str,
-) -> Result<IndicatorRule> {
-    IndicatorRule::new(
-        "trend-pullback",
-        output,
-        threshold,
-        comparison,
-        BTreeMap::from([(group.to_owned(), 1.0)]),
-    )
+#[derive(Default)]
+pub struct TrendPullbackStrategy {
+    pub market: Market,
 }
 
-pub fn build() -> Result<ConfluenceScoringStrategy> {
-    let indicators = IndicatorConfig::new("trend-pullback", 36, |bars| {
-        let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
-        let spread = ema_spread(&close, 8, 21);
-        let macd = macd_histogram(&close);
-        let rsi = rsi(&close, 14);
-        let band_distance = lower_band_distance(&close);
-        let cross_above = |values: &[f64], level: f64| {
-            let mut crossed = vec![0.0; values.len()];
-            for index in 1..values.len() {
-                crossed[index] = f64::from(values[index] > level && values[index - 1] <= level);
-            }
-            crossed
-        };
-        Ok(BTreeMap::from([
-            ("spread".to_owned(), spread.clone()),
-            ("macd".to_owned(), macd.clone()),
-            ("rsi".to_owned(), rsi.clone()),
-            ("atr-percent".to_owned(), atr_percent(bars)),
-            ("band-distance".to_owned(), band_distance.clone()),
-            ("spread-cross".to_owned(), cross_above(&spread, 0.0)),
-            ("macd-cross".to_owned(), cross_above(&macd, 0.0)),
-            ("rsi-cross".to_owned(), cross_above(&rsi, 50.0)),
-            ("band-cross".to_owned(), cross_above(&band_distance, 0.0)),
-        ]))
-    })?;
+fn prepare(bars: &[Bar]) -> Result<IndicatorOutputs> {
+    let close: Vec<_> = bars.iter().map(|bar| bar.close).collect();
+    let spread = ema_spread(&close, 8, 21);
+    let macd = macd_histogram(&close);
+    let rsi = rsi(&close, 14);
+    let band_distance = lower_band_distance(&close);
+    let cross_above = |values: &[f64], level: f64| {
+        let mut crossed = vec![0.0; values.len()];
+        for index in 1..values.len() {
+            crossed[index] = f64::from(values[index] > level && values[index - 1] <= level);
+        }
+        crossed
+    };
+    Ok(IndicatorOutputs::from([
+        ("spread-cross".into(), cross_above(&spread, 0.0)),
+        ("macd-cross".into(), cross_above(&macd, 0.0)),
+        ("rsi-cross".into(), cross_above(&rsi, 50.0)),
+        ("band-cross".into(), cross_above(&band_distance, 0.0)),
+        ("spread".into(), spread),
+        ("macd".into(), macd),
+        ("rsi".into(), rsi),
+        ("atr-percent".into(), atr_percent(bars)),
+        ("band-distance".into(), band_distance),
+    ]))
+}
 
-    let exit = ConfluenceScoreConfig::new(
-        "trend-exit",
-        SignalSide::CloseLong,
-        BTreeMap::from([
-            (
-                "overbought".to_owned(),
-                rule("rsi", 70.0, Comparison::GreaterThanOrEqual, "exit")?,
-            ),
-            (
-                "negative-macd".to_owned(),
-                rule("macd", 0.0, Comparison::LessThan, "exit")?,
-            ),
-            (
-                "negative-spread".to_owned(),
-                rule("spread", 0.0, Comparison::LessThan, "exit")?,
-            ),
-        ]),
-        BTreeMap::from([("exit".to_owned(), 1.0)]),
-    )?;
-    let entry = ConfluenceScoreConfig::new(
-        "trend-pullback-entry",
-        SignalSide::OpenLong,
-        BTreeMap::from([
-            (
-                "uptrend".to_owned(),
-                rule("spread", 0.0, Comparison::GreaterThan, "uptrend")?,
-            ),
-            (
-                "positive-macd".to_owned(),
-                rule("macd", 0.0, Comparison::GreaterThan, "positive-macd")?,
-            ),
-            (
-                "not-overbought".to_owned(),
-                rule("rsi", 70.0, Comparison::LessThan, "not-overbought")?,
-            ),
-            (
-                "atr-limit".to_owned(),
-                rule("atr-percent", 4.0, Comparison::LessThanOrEqual, "atr-limit")?,
-            ),
-            (
-                "spread-cross".to_owned(),
-                rule("spread-cross", 1.0, Comparison::GreaterThanOrEqual, "setup")?,
-            ),
-            (
-                "macd-cross".to_owned(),
-                rule("macd-cross", 1.0, Comparison::GreaterThanOrEqual, "setup")?,
-            ),
-            (
-                "rsi-cross".to_owned(),
-                rule("rsi-cross", 1.0, Comparison::GreaterThanOrEqual, "setup")?,
-            ),
-            (
-                "band-cross".to_owned(),
-                rule("band-cross", 1.0, Comparison::GreaterThanOrEqual, "setup")?,
-            ),
-        ]),
-        BTreeMap::from([
-            ("uptrend".to_owned(), 1.0),
-            ("positive-macd".to_owned(), 1.0),
-            ("not-overbought".to_owned(), 1.0),
-            ("atr-limit".to_owned(), 1.0),
-            ("setup".to_owned(), 1.0),
-        ]),
-    )?;
-
-    let strategy = ConfluenceScoringStrategy::new(
-        "trend-pullback",
-        "BTC",
-        vec![indicators],
-        vec![exit, entry],
-    )?
-    .with_position_fraction(0.25)?
-    .with_long_rules(LongRules {
-        take_profit: Some(0.03),
-        stop_loss: Some(StopLoss::Trailing(0.02)),
-        entry_cooldown_bars: 3,
-        max_exposure: Some(0.50),
-        size_from_equity: true,
-    });
-    Ok(strategy)
+impl ConfluenceScoringStrategy for TrendPullbackStrategy {
+    fn algorithm_id(&self) -> &str {
+        "trend-pullback"
+    }
+    fn schedule(&self) -> Schedule {
+        Schedule::every(self.market.frame)
+    }
+    fn data_sources(&self) -> Vec<DataSource> {
+        vec![self.market.prices(60)]
+    }
+    fn position_sizes(&self) -> Vec<PositionSize> {
+        vec![PositionSize::percentage(&self.market.universe.symbol, 25.0)]
+    }
+    fn long_rules(&self) -> LongRules {
+        LongRules {
+            take_profit: Some(0.03),
+            stop_loss: Some(StopLoss::Trailing(0.02)),
+            entry_cooldown_bars: 3,
+            max_exposure: Some(0.50),
+            size_from_equity: true,
+        }
+    }
+    fn indicator_configs(&self) -> Vec<IndicatorConfig> {
+        vec![
+            IndicatorConfig::new("trend-pullback")
+                .data_source("prices")
+                .minimum_history(36)
+                .execution(IndicatorExecution::Precompute)
+                .calculate(prepare),
+        ]
+    }
+    fn confluence_cards(&self) -> Vec<ConfluenceScoreConfig> {
+        let rule = |output| IndicatorRule::new("trend-pullback", output);
+        let exit = ConfluenceScoreConfig::new("trend-exit")
+            .side(SignalSide::CloseLong)
+            .rule(
+                "overbought",
+                rule("rsi")
+                    .greater_than_or_equal(70.0)
+                    .group_weight("exit", 1.0),
+            )
+            .rule(
+                "negative-macd",
+                rule("macd").less_than(0.0).group_weight("exit", 1.0),
+            )
+            .rule(
+                "negative-spread",
+                rule("spread").less_than(0.0).group_weight("exit", 1.0),
+            )
+            .group_threshold("exit", 1.0);
+        let mut entry = ConfluenceScoreConfig::new("trend-pullback-entry")
+            .side(SignalSide::OpenLong)
+            .rule(
+                "uptrend",
+                rule("spread")
+                    .greater_than(0.0)
+                    .group_weight("uptrend", 1.0),
+            )
+            .rule(
+                "positive-macd",
+                rule("macd")
+                    .greater_than(0.0)
+                    .group_weight("positive-macd", 1.0),
+            )
+            .rule(
+                "not-overbought",
+                rule("rsi")
+                    .less_than(70.0)
+                    .group_weight("not-overbought", 1.0),
+            )
+            .rule(
+                "atr-limit",
+                rule("atr-percent")
+                    .less_than_or_equal(4.0)
+                    .group_weight("atr-limit", 1.0),
+            )
+            .group_threshold("uptrend", 1.0)
+            .group_threshold("positive-macd", 1.0)
+            .group_threshold("not-overbought", 1.0)
+            .group_threshold("atr-limit", 1.0)
+            .group_threshold("setup", 1.0);
+        for output in ["spread-cross", "macd-cross", "rsi-cross", "band-cross"] {
+            entry = entry.rule(
+                output,
+                rule(output).greater_than(0.0).group_weight("setup", 1.0),
+            );
+        }
+        vec![exit, entry]
+    }
 }

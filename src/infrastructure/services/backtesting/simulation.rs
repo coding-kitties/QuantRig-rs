@@ -1,7 +1,13 @@
-use crate::domain::backtesting::{BacktestResult, EquityPoint, Fill, Study, TradeRepository};
-use crate::domain::models::{Bar, OrderSide};
+use crate::domain::backtesting::{
+    BacktestResult, EquityPoint, Fill, RunConfiguration, SnapshotInterval, TradeRepository,
+};
+use crate::domain::models::{Bar, OrderSide, Portfolio};
 use crate::domain::{BacktestError, Result};
-use crate::services::trading::{FillRecorder, TradingSession};
+use crate::infrastructure::repositories::Repositories;
+use crate::services::trading::{
+    FillRecorder, OrderService, PortfolioService, PortfolioSnapshotService, PositionService,
+    PositionSnapshotService,
+};
 use crate::strategies::{
     LongRules, ScalingRules, Signal, SignalIntent, SignalSide, StopLoss, Strategy, StrategyContext,
 };
@@ -14,13 +20,13 @@ pub(crate) enum ExecutionTiming {
 
 pub(crate) fn run_simulation(
     timing: ExecutionTiming,
-    study: &Study,
+    config: RunConfiguration<'_>,
     strategy: &dyn Strategy,
     bars: &[Bar],
-    create_session: impl FnOnce(&Study) -> Result<TradingSession>,
     create_repository: impl FnOnce() -> Box<dyn TradeRepository>,
 ) -> Result<BacktestResult> {
     strategy.validate_strategy()?;
+    let study = config.study;
     let range = study.window.train_range;
     if bars.windows(2).any(|w| w[0].timestamp >= w[1].timestamp)
         || bars.last().is_some_and(|bar| bar.timestamp > range.end())
@@ -81,7 +87,18 @@ pub(crate) fn run_simulation(
     let mut entry_count = 0;
     let mut scale_out_count = 0;
     let mut last_action = None;
-    let mut session = create_session(study)?;
+    // Each strategy gets isolated accounting, even if the app is backed by SQLite.
+    let repositories = Repositories::in_memory();
+    let portfolios = PortfolioService::new(&repositories);
+    let portfolio = portfolios.create(Portfolio::new(
+        "backtest",
+        &study.universe.trading_symbol,
+        study.initial_capital,
+        &study.universe.market,
+    )?)?;
+    let orders = OrderService::for_backtest(&repositories, portfolio.id);
+    let positions = PositionService::new(&repositories, portfolio.id);
+    let snapshots = PortfolioSnapshotService::new(&repositories, portfolio.id);
     let mut fills = FillRecorder::new(create_repository());
     let mut equity = Vec::with_capacity(bars.len() - first);
     let mut final_equity = study.initial_capital;
@@ -90,7 +107,8 @@ pub(crate) fn run_simulation(
 
     for absolute_index in first..bars.len() {
         let bar = bars[absolute_index];
-        let (cash, long_units, short_units) = account_balances(&session, symbol);
+        let (cash, long_units, short_units) =
+            account_balances(&portfolios, &positions, portfolio.id, symbol)?;
         let history = &bars[..=absolute_index];
         let context =
             |long_units, short_units, opened_at, entry_count, scale_out_count| StrategyContext {
@@ -159,7 +177,6 @@ pub(crate) fn run_simulation(
                         opened_at = Some(absolute_index);
                         entry_count = 1;
                         scale_out_count = 0;
-                        last_action = Some(absolute_index);
                         filled_quantity = Some(quantity);
                     }
                 }
@@ -186,7 +203,6 @@ pub(crate) fn run_simulation(
                         let added = budget / bar.close;
                         ensure_quantity(added)?;
                         entry_count += 1;
-                        last_action = Some(absolute_index);
                         filled_quantity = Some(added);
                     }
                 }
@@ -202,7 +218,6 @@ pub(crate) fn run_simulation(
                         opened_at = Some(absolute_index);
                         entry_count = 1;
                         scale_out_count = 0;
-                        last_action = Some(absolute_index);
                         filled_quantity = Some(quantity);
                     }
                 }
@@ -215,19 +230,16 @@ pub(crate) fn run_simulation(
                     }
                     let quantity = long_units * fraction;
                     scale_out_count += 1;
-                    last_action = Some(absolute_index);
                     filled_quantity = Some(quantity);
                 }
                 SignalSide::CloseLong if long_units > 0.0 => {
                     let quantity = long_units;
                     reset_position(&mut opened_at, &mut entry_count, &mut scale_out_count);
-                    last_action = Some(absolute_index);
                     filled_quantity = Some(quantity);
                 }
                 SignalSide::CloseShort if short_units > 0.0 => {
                     let quantity = short_units;
                     reset_position(&mut opened_at, &mut entry_count, &mut scale_out_count);
-                    last_action = Some(absolute_index);
                     filled_quantity = Some(quantity);
                 }
                 _ => {}
@@ -240,13 +252,11 @@ pub(crate) fn run_simulation(
                     SignalSide::OpenShort => OrderSide::Short,
                     SignalSide::CloseShort => OrderSide::Cover,
                 };
-                session
-                    .orders()
-                    .execute_at_close(symbol, side, quantity, bar)?;
+                orders.execute_at_close(symbol, side, quantity, bar, strategy.name())?;
+                last_action = Some(absolute_index);
                 if intent.side == SignalSide::ScaleOut
-                    && session
-                        .positions()
-                        .get(symbol)
+                    && positions
+                        .get(symbol)?
                         .is_some_and(|position| position.amount == 0.0)
                 {
                     reset_position(&mut opened_at, &mut entry_count, &mut scale_out_count);
@@ -261,7 +271,8 @@ pub(crate) fn run_simulation(
                 })?;
             }
         }
-        let (cash, long_units, short_units) = account_balances(&session, symbol);
+        let (cash, long_units, short_units) =
+            account_balances(&portfolios, &positions, portfolio.id, symbol)?;
         final_equity = account_equity(cash, long_units, short_units, bar.close)?;
         equity.push(EquityPoint {
             timestamp: bar.timestamp,
@@ -288,11 +299,25 @@ pub(crate) fn run_simulation(
             )
             .or(signal);
         }
+        let capture = match config.snapshot_interval {
+            SnapshotInterval::Daily => bars.get(absolute_index + 1).is_none_or(|next| {
+                next.timestamp.div_euclid(86_400) != bar.timestamp.div_euclid(86_400)
+            }),
+            SnapshotInterval::EveryTransaction => last_action == Some(absolute_index),
+            SnapshotInterval::StrategyIteration => true,
+        };
+        if capture {
+            snapshots.capture(bar.timestamp, final_equity)?;
+        }
     }
+    let portfolio_snapshots = snapshots.all()?;
+    let position_snapshots = PositionSnapshotService::new(&repositories, portfolio.id).all()?;
     Ok(BacktestResult {
         study_name: study.name.clone(),
         strategy_name: strategy.name().into(),
         fills: fills.into_fills()?,
+        portfolio_snapshots,
+        position_snapshots,
         equity,
         final_equity,
         decision_traces: strategy.decision_traces(),
@@ -474,16 +499,20 @@ fn exposure_allows(
     true
 }
 
-fn account_balances(session: &TradingSession, symbol: &str) -> (f64, f64, f64) {
-    let amount = session
-        .positions()
-        .get(symbol)
+fn account_balances(
+    portfolios: &PortfolioService<'_>,
+    positions: &PositionService<'_>,
+    portfolio_id: u64,
+    symbol: &str,
+) -> Result<(f64, f64, f64)> {
+    let amount = positions
+        .get(symbol)?
         .map_or(0.0, |position| position.amount);
-    (
-        session.portfolio().cash(),
+    Ok((
+        portfolios.get(portfolio_id)?.cash(),
         amount.max(0.0),
         (-amount).max(0.0),
-    )
+    ))
 }
 
 fn account_equity(cash: f64, long_units: f64, short_units: f64, price: f64) -> Result<f64> {

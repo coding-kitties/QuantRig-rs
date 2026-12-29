@@ -5,12 +5,13 @@ use std::sync::Arc;
 use shaku::{Component, Interface, module};
 
 use crate::domain::Result;
-use crate::domain::backtesting::{BacktestEngine, BacktestResult, Study, TradeRepository};
+use crate::domain::backtesting::{
+    BacktestEngine, BacktestResult, RunConfiguration, Study, TradeRepository,
+};
 use crate::domain::models::Bar;
 use crate::infrastructure::services::backtesting::{
-    ExecutionTiming, InMemoryTradeRepository, run_simulation,
+    ExecutionTiming, InMemoryFillRepository, run_simulation,
 };
-use crate::services::trading::TradingSession;
 use crate::strategies::Strategy;
 
 trait TradeRepositoryFactory: Interface {
@@ -28,17 +29,17 @@ where
 
 #[derive(Component)]
 #[shaku(interface = TradeRepositoryFactory)]
-struct InMemoryTradeRepositoryFactory;
+struct InMemoryFillRepositoryFactory;
 
-impl TradeRepositoryFactory for InMemoryTradeRepositoryFactory {
+impl TradeRepositoryFactory for InMemoryFillRepositoryFactory {
     fn create(&self) -> Box<dyn TradeRepository> {
-        Box::<InMemoryTradeRepository>::default()
+        Box::<InMemoryFillRepository>::default()
     }
 }
 
 module! {
     pub(super) BacktestingBindings {
-        components = [InMemoryTradeRepositoryFactory, InMemorySessionFactory, RunScopedEngine],
+        components = [InMemoryFillRepositoryFactory, RunScopedEngine],
         providers = []
     }
 }
@@ -74,7 +75,7 @@ impl BacktestingModule {
     }
 
     /// Configures the vector engine with a custom repository factory for
-    /// strategy-facing fills. Accounting still uses the run-local ledger.
+    /// strategy-facing fills. Accounting still uses run-local repositories.
     ///
     /// `factory` must return a new, empty repository for each simulation.
     pub fn with_trade_repository(
@@ -102,43 +103,28 @@ pub(super) trait EngineBinding: BacktestEngine + Interface {}
 
 impl<E: BacktestEngine + Interface> EngineBinding for E {}
 
-trait SessionFactory: Interface {
-    fn create(&self, trading_symbol: &str, initial_cash: f64) -> Result<TradingSession>;
-}
-
-#[derive(Component)]
-#[shaku(interface = SessionFactory)]
-struct InMemorySessionFactory;
-
-impl SessionFactory for InMemorySessionFactory {
-    fn create(&self, trading_symbol: &str, initial_cash: f64) -> Result<TradingSession> {
-        TradingSession::new(trading_symbol, initial_cash)
-    }
-}
-
 #[derive(Component)]
 #[shaku(interface = EngineBinding)]
 struct RunScopedEngine {
     #[shaku(inject)]
     repository: Arc<dyn TradeRepositoryFactory>,
-    #[shaku(inject)]
-    sessions: Arc<dyn SessionFactory>,
     #[shaku(default = ExecutionTiming::SignalClose)]
     timing: ExecutionTiming,
 }
 
 impl BacktestEngine for RunScopedEngine {
     fn run(&self, study: &Study, strategy: &dyn Strategy, bars: &[Bar]) -> Result<BacktestResult> {
-        run_simulation(
-            self.timing,
-            study,
-            strategy,
-            bars,
-            |study| {
-                self.sessions
-                    .create(&study.universe.trading_symbol, study.initial_capital)
-            },
-            || self.repository.create(),
-        )
+        self.run_configured(study.into(), strategy, bars)
+    }
+
+    fn run_configured(
+        &self,
+        config: RunConfiguration<'_>,
+        strategy: &dyn Strategy,
+        bars: &[Bar],
+    ) -> Result<BacktestResult> {
+        run_simulation(self.timing, config, strategy, bars, || {
+            self.repository.create()
+        })
     }
 }

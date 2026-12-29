@@ -1,32 +1,29 @@
 use quantrig_rs::app::{
-    App, AppConfig, Bar, Execution, OrderId, OrderRequest, OrderSide, OrderStatus, OrderType,
-    TradeSide, TradeStatus, TradingSession, TradingStorage, create_app,
+    AppConfig, AppContainer, Bar, Execution, OrderRequest, OrderSide, OrderStatus, OrderType,
+    Portfolio, TradeSide, TradeStatus, TradingStorage,
 };
 
-fn in_memory_app() -> App {
-    create_app(AppConfig {
+fn funded_container() -> (AppContainer, u64) {
+    let container = AppContainer::from_config(AppConfig {
         trading_storage: TradingStorage::InMemory,
         ..AppConfig::default()
-    })
+    });
+    let portfolio = container
+        .portfolio_service()
+        .unwrap()
+        .create(Portfolio::new("main", "EUR", 1_000.0, "TEST").unwrap())
+        .unwrap();
+    (container, portfolio.id)
 }
 
-fn limit(
-    session: &mut TradingSession,
-    symbol: &str,
-    side: OrderSide,
-    quantity: f64,
-    price: f64,
-) -> OrderId {
-    session
-        .orders()
-        .submit(OrderRequest {
-            symbol: symbol.into(),
-            side,
-            order_type: OrderType::Limit { price },
-            quantity,
-            created_at: 1,
-        })
-        .unwrap()
+fn limit(symbol: &str, side: OrderSide, quantity: f64, price: f64) -> OrderRequest {
+    OrderRequest {
+        symbol: symbol.into(),
+        side,
+        order_type: OrderType::Limit { price },
+        quantity,
+        created_at: 1,
+    }
 }
 
 fn execution(quantity: f64, price: f64, fee: f64, timestamp: i64) -> Execution {
@@ -38,8 +35,61 @@ fn execution(quantity: f64, price: f64, fee: f64, timestamp: i64) -> Execution {
     }
 }
 
-fn settle(session: &mut TradingSession, order: OrderId, fill: Execution) {
-    session.orders().fill(order, fill).unwrap();
+#[test]
+fn orders_positions_trades_and_snapshots_are_isolated_by_portfolio() {
+    let (container, main) = funded_container();
+    let portfolios = container.portfolio_service().unwrap();
+    let other = portfolios
+        .create(Portfolio::new("other", "EUR", 500.0, "TEST").unwrap())
+        .unwrap()
+        .id;
+    let first = container.order_service(main).unwrap();
+    let second = container.order_service(other).unwrap();
+    let buy = first
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    assert!(second.all().unwrap().is_empty());
+    let another = second
+        .submit(limit("ADA", OrderSide::Buy, 2.0, 80.0))
+        .unwrap();
+    assert_ne!(buy, another);
+    assert!(second.fill(buy, execution(1.0, 80.0, 0.0, 2)).is_err());
+    assert_eq!(first.get(buy).unwrap().filled_quantity, 0.0);
+    first.fill(buy, execution(1.0, 100.0, 0.0, 2)).unwrap();
+    second.fill(another, execution(2.0, 80.0, 0.0, 2)).unwrap();
+    for (id, order, quantity, cash) in [(main, buy, 1.0, 900.0), (other, another, 2.0, 340.0)] {
+        assert_eq!(portfolios.get(id).unwrap().available_cash, cash);
+        assert_eq!(
+            container
+                .position_service(id)
+                .unwrap()
+                .get("ADA")
+                .unwrap()
+                .unwrap()
+                .amount,
+            quantity
+        );
+        let trades = container.trade_service(id).unwrap();
+        assert_eq!(trades.all().unwrap(), [trades.get(order).unwrap().unwrap()]);
+        let snapshots = container
+            .portfolio_snapshot_service(id)
+            .unwrap()
+            .all()
+            .unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.iter().all(|snapshot| snapshot.portfolio_id == id));
+        let holdings = container
+            .position_snapshot_service(id)
+            .unwrap()
+            .for_symbol("ADA")
+            .unwrap();
+        assert_eq!(holdings.len(), 2);
+        assert!(
+            holdings
+                .iter()
+                .all(|holding| holding.position.portfolio_id == id)
+        );
+    }
 }
 
 // Adapted behavior from the Python framework's test_order_service.py,
@@ -48,151 +98,263 @@ fn settle(session: &mut TradingSession, order: OrderId, fill: Execution) {
 
 #[test]
 fn pending_buy_reserves_cash_and_cancel_returns_only_unspent_cash() {
-    let app = in_memory_app();
-    let mut session = app.trading_session("EUR", 1_000.0).unwrap();
-    let order = limit(&mut session, "ADA", OrderSide::Buy, 2.0, 100.0);
-    assert_eq!(session.portfolio().available_cash, 800.0);
-    assert_eq!(session.positions().get("EUR").unwrap().amount, 800.0);
-    assert_eq!(session.positions().get("ADA").unwrap().amount, 0.0);
-    assert!(session.trades().get(order).is_none());
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let order = orders
+        .submit(limit("ADA", OrderSide::Buy, 2.0, 100.0))
+        .unwrap();
+    assert_eq!(portfolio().available_cash, 800.0);
+    assert_eq!(positions.get("EUR").unwrap().unwrap().amount, 800.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().amount, 0.0);
+    assert!(trades.get(order).unwrap().is_none());
 
-    settle(&mut session, order, execution(1.0, 90.0, 2.0, 2));
-    assert_eq!(session.portfolio().available_cash, 808.0);
-    assert_eq!(session.portfolio().reserved_cash, 100.0);
-    let position = session.positions().get("ADA").unwrap();
+    orders.fill(order, execution(1.0, 90.0, 2.0, 2)).unwrap();
+    assert_eq!(portfolio().available_cash, 808.0);
+    assert_eq!(portfolio().reserved_cash, 100.0);
+    let position = positions.get("ADA").unwrap().unwrap();
     assert_eq!((position.amount, position.cost), (1.0, 90.0));
-    assert_eq!(session.trades().get(order).unwrap().opened_quantity, 1.0);
-    session.orders().cancel(order, 3).unwrap();
-    assert_eq!(session.portfolio().available_cash, 908.0);
-    assert_eq!(session.portfolio().reserved_cash, 0.0);
-    let mut orders = session.orders();
-    assert_eq!(orders.pending().count(), 0);
+    assert_eq!(trades.get(order).unwrap().unwrap().opened_quantity, 1.0);
+    orders.cancel(order, 3).unwrap();
+    assert_eq!(portfolio().available_cash, 908.0);
+    assert_eq!(portfolio().reserved_cash, 0.0);
+    assert_eq!(orders.pending().unwrap().len(), 0);
     assert_eq!(orders.get(order).unwrap().status, OrderStatus::Canceled);
     assert!(orders.fill(order, execution(1.0, 90.0, 0.0, 4)).is_err());
-    assert!(
-        app.trading_session("EUR", 1_000.0)
-            .unwrap()
-            .orders()
-            .all()
-            .next()
-            .is_none()
-    );
 }
 
 #[test]
 fn sell_realizes_only_filled_quantity_and_cancel_releases_lots() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let buy = limit(&mut session, "ADA", OrderSide::Buy, 2.0, 100.0);
-    settle(&mut session, buy, execution(2.0, 100.0, 2.0, 2));
-    let sell = limit(&mut session, "ADA", OrderSide::Sell, 2.0, 120.0);
-    let trade = session.trades().get(buy).unwrap();
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let buy = orders
+        .submit(limit("ADA", OrderSide::Buy, 2.0, 100.0))
+        .unwrap();
+    orders.fill(buy, execution(2.0, 100.0, 2.0, 2)).unwrap();
+    let sell = orders
+        .submit(limit("ADA", OrderSide::Sell, 2.0, 120.0))
+        .unwrap();
+    let trade = trades.get(buy).unwrap().unwrap();
     assert_eq!(trade.status(), TradeStatus::Open);
     assert_eq!(trade.available_quantity(), 0.0);
     assert_eq!(trade.realized_pnl, 0.0);
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 200.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 200.0);
 
-    settle(&mut session, sell, execution(1.0, 130.0, 1.0, 3));
-    assert_eq!(session.trades().get(buy).unwrap().realized_pnl, 28.0);
+    orders.fill(sell, execution(1.0, 130.0, 1.0, 3)).unwrap();
+    assert_eq!(trades.get(buy).unwrap().unwrap().realized_pnl, 28.0);
     assert_eq!(
-        session.trades().get(buy).unwrap().status(),
+        trades.get(buy).unwrap().unwrap().status(),
         TradeStatus::Open
     );
-    assert_eq!(session.portfolio().available_cash, 927.0);
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 100.0);
-    session.orders().cancel(sell, 4).unwrap();
-    assert_eq!(session.trades().get(buy).unwrap().available_quantity(), 1.0);
+    assert_eq!(portfolio().available_cash, 927.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 100.0);
+    orders.cancel(sell, 4).unwrap();
+    assert_eq!(trades.get(buy).unwrap().unwrap().available_quantity(), 1.0);
 
-    let final_sell = limit(&mut session, "ADA", OrderSide::Sell, 1.0, 140.0);
-    settle(&mut session, final_sell, execution(1.0, 140.0, 1.0, 5));
-    let trade = session.trades().get(buy).unwrap();
+    let final_sell = orders
+        .submit(limit("ADA", OrderSide::Sell, 1.0, 140.0))
+        .unwrap();
+    orders
+        .fill(final_sell, execution(1.0, 140.0, 1.0, 5))
+        .unwrap();
+    let trade = trades.get(buy).unwrap().unwrap();
     assert_eq!(trade.status(), TradeStatus::Closed);
     assert_eq!(trade.closed_at, Some(5));
     assert_eq!(trade.realized_pnl, 66.0);
-    assert_eq!(session.portfolio().realized_pnl, 66.0);
-    assert_eq!(session.portfolio().available_cash, 1_066.0);
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 0.0);
+    assert_eq!(portfolio().realized_pnl, 66.0);
+    assert_eq!(portfolio().available_cash, 1_066.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 0.0);
 }
 
 #[test]
 fn short_collateral_fifo_covers_and_fees_match_the_reference() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
     for (i, price) in [100.0, 120.0].into_iter().enumerate() {
-        let cash = session.portfolio().available_cash;
-        let order = limit(&mut session, "ADA", OrderSide::Short, 1.0, price);
-        assert_eq!(session.portfolio().available_cash, cash - price);
-        settle(
-            &mut session,
-            order,
-            execution(1.0, price, 2.0, i as i64 + 2),
-        );
-        assert_eq!(session.portfolio().available_cash, cash + price - 2.0);
-        assert_eq!(session.trades().get(order).unwrap().side, TradeSide::Short);
+        let cash = portfolio().available_cash;
+        let order = orders
+            .submit(limit("ADA", OrderSide::Short, 1.0, price))
+            .unwrap();
+        assert_eq!(portfolio().available_cash, cash - price);
+        orders
+            .fill(order, execution(1.0, price, 2.0, i as i64 + 2))
+            .unwrap();
+        assert_eq!(portfolio().available_cash, cash + price - 2.0);
+        assert_eq!(trades.get(order).unwrap().unwrap().side, TradeSide::Short);
     }
-    assert_eq!(session.positions().get("ADA").unwrap().amount, -2.0);
-    let cover = limit(&mut session, "ADA", OrderSide::Cover, 1.0, 80.0);
-    assert_eq!(session.portfolio().available_cash, 1_136.0);
-    settle(&mut session, cover, execution(1.0, 80.0, 1.0, 4));
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 120.0);
-    assert_eq!(session.portfolio().available_cash, 1_135.0);
-    assert_eq!(session.portfolio().realized_pnl, 17.0);
-    let cover = limit(&mut session, "ADA", OrderSide::Cover, 1.0, 90.0);
-    settle(&mut session, cover, execution(1.0, 90.0, 1.0, 5));
-    assert_eq!(session.positions().get("ADA").unwrap().amount, 0.0);
-    assert_eq!(session.portfolio().available_cash, 1_044.0);
-    assert_eq!(session.portfolio().realized_pnl, 44.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().amount, -2.0);
+    let cover = orders
+        .submit(limit("ADA", OrderSide::Cover, 1.0, 80.0))
+        .unwrap();
+    assert_eq!(portfolio().available_cash, 1_136.0);
+    orders.fill(cover, execution(1.0, 80.0, 1.0, 4)).unwrap();
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 120.0);
+    assert_eq!(portfolio().available_cash, 1_135.0);
+    assert_eq!(portfolio().realized_pnl, 17.0);
+    let cover = orders
+        .submit(limit("ADA", OrderSide::Cover, 1.0, 90.0))
+        .unwrap();
+    orders.fill(cover, execution(1.0, 90.0, 1.0, 5)).unwrap();
+    assert_eq!(positions.get("ADA").unwrap().unwrap().amount, 0.0);
+    assert_eq!(portfolio().available_cash, 1_044.0);
+    assert_eq!(portfolio().realized_pnl, 44.0);
     assert!(
-        session
-            .trades()
+        trades
             .all()
+            .unwrap()
+            .iter()
             .all(|trade| trade.status() == TradeStatus::Closed)
     );
 }
 
 #[test]
 fn partial_cover_cancel_preserves_the_short_and_refunds_the_remainder() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let rejected = limit(&mut session, "ADA", OrderSide::Short, 10.0, 10.0);
-    assert_eq!(session.portfolio().available_cash, 900.0);
-    session.orders().reject(rejected, 2).unwrap();
-    assert_eq!(session.portfolio().available_cash, 1_000.0);
-    assert!(session.trades().get(rejected).is_none());
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let rejected = orders
+        .submit(limit("ADA", OrderSide::Short, 10.0, 10.0))
+        .unwrap();
+    assert_eq!(portfolio().available_cash, 900.0);
+    orders.reject(rejected, 2).unwrap();
+    assert_eq!(portfolio().available_cash, 1_000.0);
+    assert!(trades.get(rejected).unwrap().is_none());
 
-    let short = limit(&mut session, "ADA", OrderSide::Short, 10.0, 10.0);
-    settle(&mut session, short, execution(10.0, 10.0, 0.0, 2));
-    let cover = limit(&mut session, "ADA", OrderSide::Cover, 10.0, 8.0);
-    assert_eq!(session.portfolio().available_cash, 1_020.0);
-    settle(&mut session, cover, execution(4.0, 8.0, 0.0, 3));
-    session.orders().cancel(cover, 4).unwrap();
-    let lot = session.trades().get(short).unwrap();
+    let short = orders
+        .submit(limit("ADA", OrderSide::Short, 10.0, 10.0))
+        .unwrap();
+    orders.fill(short, execution(10.0, 10.0, 0.0, 2)).unwrap();
+    let cover = orders
+        .submit(limit("ADA", OrderSide::Cover, 10.0, 8.0))
+        .unwrap();
+    assert_eq!(portfolio().available_cash, 1_020.0);
+    orders.fill(cover, execution(4.0, 8.0, 0.0, 3)).unwrap();
+    orders.cancel(cover, 4).unwrap();
+    let lot = trades.get(short).unwrap().unwrap();
     assert_eq!(lot.status(), TradeStatus::Open);
     assert_eq!(lot.available_quantity(), 6.0);
     assert_eq!(lot.realized_pnl, 8.0);
-    assert_eq!(session.positions().get("ADA").unwrap().amount, -6.0);
-    assert_eq!(session.portfolio().available_cash, 1_068.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().amount, -6.0);
+    assert_eq!(portfolio().available_cash, 1_068.0);
 }
 
 #[test]
 fn successive_entry_fills_extend_the_same_lot_after_a_partial_exit() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let buy = limit(&mut session, "ADA", OrderSide::Buy, 3.0, 100.0);
-    settle(&mut session, buy, execution(2.0, 100.0, 2.0, 2));
-    let sell = limit(&mut session, "ADA", OrderSide::Sell, 1.0, 110.0);
-    settle(&mut session, sell, execution(1.0, 110.0, 0.0, 3));
-    settle(&mut session, buy, execution(1.0, 80.0, 1.0, 4));
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let buy = orders
+        .submit(limit("ADA", OrderSide::Buy, 3.0, 100.0))
+        .unwrap();
+    orders.fill(buy, execution(2.0, 100.0, 2.0, 2)).unwrap();
+    let sell = orders
+        .submit(limit("ADA", OrderSide::Sell, 1.0, 110.0))
+        .unwrap();
+    orders.fill(sell, execution(1.0, 110.0, 0.0, 3)).unwrap();
+    orders.fill(buy, execution(1.0, 80.0, 1.0, 4)).unwrap();
 
-    assert_eq!(session.trades().all().count(), 1);
-    let lot = session.trades().get(buy).unwrap();
+    assert_eq!(trades.all().unwrap().len(), 1);
+    let lot = trades.get(buy).unwrap().unwrap();
     assert_eq!((lot.opened_quantity, lot.remaining_quantity), (3.0, 2.0));
     assert_eq!(lot.remaining_cost, 180.0);
     assert_eq!(lot.realized_pnl, 9.0);
-    let position = session.positions().get("ADA").unwrap();
+    let position = positions.get("ADA").unwrap().unwrap();
     assert_eq!((position.amount, position.cost), (2.0, 180.0));
-    assert_eq!(session.portfolio().fees, 3.0);
+    assert_eq!(portfolio().fees, 3.0);
+}
+
+#[test]
+fn trailing_stop_tracks_marks_and_reports_only_available_lots() {
+    let (container, id) = funded_container();
+    let orders = container.order_service(id).unwrap();
+    let trades = container.trade_service(id).unwrap();
+    let buy = orders
+        .submit(limit("BTC", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    orders.fill(buy, execution(1.0, 100.0, 1.0, 2)).unwrap();
+    trades
+        .add_stop_loss(
+            buy,
+            quantrig_rs::app::RiskRule {
+                percentage: 10.0,
+                trailing: true,
+                sell_percentage: 100.0,
+                mirror_on_exchange: false,
+            },
+        )
+        .unwrap();
+    trades
+        .update_trades_with_market_data("BTC", 120.0, 3)
+        .unwrap();
+    assert!(trades.triggered_trades("BTC").unwrap().is_empty());
+    trades
+        .update_trades_with_market_data("BTC", 107.0, 4)
+        .unwrap();
+    assert_eq!(
+        trades.triggered_trades("BTC").unwrap()[0].opening_order_id,
+        buy
+    );
+    let mut sell = limit("BTC", OrderSide::Sell, 1.0, 107.0);
+    sell.created_at = 5;
+    orders.submit(sell).unwrap();
+    assert!(trades.triggered_trades("BTC").unwrap().is_empty());
 }
 
 #[test]
 fn invalid_reservations_and_executions_are_atomic() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
     let request = OrderRequest {
         symbol: "ADA".into(),
         side: OrderSide::Buy,
@@ -202,12 +364,16 @@ fn invalid_reservations_and_executions_are_atomic() {
         quantity: 11.0,
         created_at: 1,
     };
-    assert!(session.orders().submit(request).is_err());
-    assert_eq!(session.orders().all().count(), 0);
-    assert!(session.positions().get("ADA").is_none());
-    assert_eq!(session.portfolio().available_cash, 1_000.0);
+    assert!(orders.submit(request).is_err());
+    assert_eq!(orders.all().unwrap().len(), 0);
+    assert!(positions.get("ADA").unwrap().is_none());
+    assert_eq!(portfolio().available_cash, 1_000.0);
 
-    let buy = limit(&mut session, "ADA", OrderSide::Buy, 1.0, 100.0);
+    let buy = orders
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    // The failed reservation must also roll back the asset's ID allocation.
+    assert_eq!(orders.get(buy).unwrap().position_id, 2);
     for invalid in [
         execution(1.0, 100.0, f64::NAN, 2),
         execution(1.0, 100.0, -1.0, 2),
@@ -216,31 +382,39 @@ fn invalid_reservations_and_executions_are_atomic() {
         execution(1.0, 101.0, 0.0, 2),
         execution(1.0, 100.0, 0.0, 0),
     ] {
-        assert!(session.orders().fill(buy, invalid).is_err());
-        assert_eq!(session.orders().get(buy).unwrap().filled_quantity, 0.0);
-        assert_eq!(session.portfolio().available_cash, 900.0);
-        assert_eq!(session.portfolio().reserved_cash, 100.0);
-        assert_eq!(session.positions().get("ADA").unwrap().amount, 0.0);
-        assert_eq!(session.trades().all().count(), 0);
+        assert!(orders.fill(buy, invalid).is_err());
+        assert_eq!(orders.get(buy).unwrap().filled_quantity, 0.0);
+        assert_eq!(portfolio().available_cash, 900.0);
+        assert_eq!(portfolio().reserved_cash, 100.0);
+        assert_eq!(positions.get("ADA").unwrap().unwrap().amount, 0.0);
+        assert_eq!(trades.all().unwrap().len(), 0);
     }
-    session.orders().expire(buy, 3).unwrap();
-    assert_eq!(session.portfolio().available_cash, 1_000.0);
-    assert_eq!(
-        session.orders().get(buy).unwrap().status,
-        OrderStatus::Expired
-    );
+    orders.expire(buy, 3).unwrap();
+    assert_eq!(portfolio().available_cash, 1_000.0);
+    assert_eq!(orders.get(buy).unwrap().status, OrderStatus::Expired);
 }
 
 #[test]
 fn competing_exits_keep_their_lots_and_releasing_one_does_not_unreserve_another() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let first = limit(&mut session, "ADA", OrderSide::Buy, 1.0, 100.0);
-    let second = limit(&mut session, "ADA", OrderSide::Buy, 1.0, 120.0);
-    settle(&mut session, first, execution(1.0, 100.0, 0.0, 2));
-    settle(&mut session, second, execution(1.0, 120.0, 0.0, 3));
-    let first_exit = limit(&mut session, "ADA", OrderSide::Sell, 1.0, 130.0);
-    let second_exit = limit(&mut session, "ADA", OrderSide::Sell, 1.0, 130.0);
-    let extra_exit = session.orders().submit(OrderRequest {
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let first = orders
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    let second = orders
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 120.0))
+        .unwrap();
+    orders.fill(first, execution(1.0, 100.0, 0.0, 2)).unwrap();
+    orders.fill(second, execution(1.0, 120.0, 0.0, 3)).unwrap();
+    let first_exit = orders
+        .submit(limit("ADA", OrderSide::Sell, 1.0, 130.0))
+        .unwrap();
+    let second_exit = orders
+        .submit(limit("ADA", OrderSide::Sell, 1.0, 130.0))
+        .unwrap();
+    let extra_exit = orders.submit(OrderRequest {
         symbol: "ADA".into(),
         side: OrderSide::Sell,
         order_type: OrderType::Limit { price: 130.0 },
@@ -248,54 +422,73 @@ fn competing_exits_keep_their_lots_and_releasing_one_does_not_unreserve_another(
         created_at: 3,
     });
     assert!(extra_exit.is_err());
-    settle(&mut session, second_exit, execution(1.0, 130.0, 0.0, 4));
+    orders
+        .fill(second_exit, execution(1.0, 130.0, 0.0, 4))
+        .unwrap();
     assert_eq!(
-        session.trades().get(first).unwrap().available_quantity(),
+        trades.get(first).unwrap().unwrap().available_quantity(),
         0.0
     );
-    assert_eq!(session.trades().get(second).unwrap().realized_pnl, 10.0);
-    session.orders().reject(first_exit, 5).unwrap();
+    assert_eq!(trades.get(second).unwrap().unwrap().realized_pnl, 10.0);
+    orders.reject(first_exit, 5).unwrap();
     assert_eq!(
-        session.positions().get("ADA").unwrap().available_quantity(),
+        positions.get("ADA").unwrap().unwrap().available_quantity(),
         1.0
     );
     assert_eq!(
-        session.trades().get(first).unwrap().available_quantity(),
+        trades.get(first).unwrap().unwrap().available_quantity(),
         1.0
     );
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 100.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 100.0);
 }
 
 #[test]
 fn full_fractional_exit_handles_fifo_roundoff() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
     for (i, quantity) in [0.1, 0.2, 0.3].into_iter().enumerate() {
-        let buy = limit(&mut session, "ADA", OrderSide::Buy, quantity, 100.0);
-        settle(
-            &mut session,
-            buy,
-            execution(quantity, 100.0, 0.0, i as i64 + 2),
-        );
+        let buy = orders
+            .submit(limit("ADA", OrderSide::Buy, quantity, 100.0))
+            .unwrap();
+        orders
+            .fill(buy, execution(quantity, 100.0, 0.0, i as i64 + 2))
+            .unwrap();
     }
-    let quantity = session.positions().get("ADA").unwrap().amount;
-    let sell = limit(&mut session, "ADA", OrderSide::Sell, quantity, 110.0);
-    settle(&mut session, sell, execution(quantity, 110.0, 0.0, 5));
-    assert_eq!(session.positions().get("ADA").unwrap().amount, 0.0);
+    let quantity = positions.get("ADA").unwrap().unwrap().amount;
+    let sell = orders
+        .submit(limit("ADA", OrderSide::Sell, quantity, 110.0))
+        .unwrap();
+    orders
+        .fill(sell, execution(quantity, 110.0, 0.0, 5))
+        .unwrap();
+    assert_eq!(positions.get("ADA").unwrap().unwrap().amount, 0.0);
     assert!(
-        session
-            .trades()
+        trades
             .all()
+            .unwrap()
+            .iter()
             .all(|trade| trade.status() == TradeStatus::Closed)
     );
-    assert!((session.portfolio().realized_pnl - 6.0).abs() < 1e-12);
+    assert!((portfolio().realized_pnl - 6.0).abs() < 1e-12);
 }
 
 #[test]
 fn pending_limit_fills_when_touched_and_stop_limit_needs_a_later_bar() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let order = limit(&mut session, "ADA", OrderSide::Buy, 1.0, 100.0);
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let order = orders
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
     {
-        let mut orders = session.orders();
         assert!(
             orders
                 .process_bar("ADA", Bar::from_close(0, 99.0))
@@ -316,7 +509,6 @@ fn pending_limit_fills_when_touched_and_stop_limit_needs_a_later_bar() {
         );
     }
 
-    let mut orders = session.orders();
     let stop = orders
         .submit(OrderRequest {
             symbol: "ADA".into(),
@@ -348,9 +540,17 @@ fn pending_limit_fills_when_touched_and_stop_limit_needs_a_later_bar() {
 
 #[test]
 fn market_order_settles_at_the_bar_close_not_the_reservation_price() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let id = session
-        .orders()
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let id = orders
         .submit(OrderRequest {
             symbol: "ADA".into(),
             side: OrderSide::Buy,
@@ -361,20 +561,30 @@ fn market_order_settles_at_the_bar_close_not_the_reservation_price() {
             created_at: 1,
         })
         .unwrap();
-    assert_eq!(session.portfolio().reserved_cash, 200.0);
+    assert_eq!(portfolio().reserved_cash, 200.0);
 
     let bar = Bar::from_close(2, 110.0);
-    assert!(session.orders().process_bar("DOT", bar).unwrap().is_empty());
-    assert_eq!(session.orders().process_bar("ADA", bar).unwrap(), [id]);
-    assert_eq!(session.orders().get(id).unwrap().filled_value, 220.0);
-    assert_eq!(session.portfolio().available_cash, 780.0);
-    assert_eq!(session.portfolio().reserved_cash, 0.0);
-    assert_eq!(session.positions().get("ADA").unwrap().cost, 220.0);
+    assert!(orders.process_bar("DOT", bar).unwrap().is_empty());
+    assert_eq!(orders.process_bar("ADA", bar).unwrap(), [id]);
+    assert_eq!(orders.get(id).unwrap().filled_value, 220.0);
+    assert_eq!(portfolio().available_cash, 780.0);
+    assert_eq!(portfolio().reserved_cash, 0.0);
+    assert_eq!(positions.get("ADA").unwrap().unwrap().cost, 220.0);
 }
 
 #[test]
 fn cover_requires_sufficient_short_units_without_reserving_cash_on_failure() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
     let cover = |quantity| OrderRequest {
         symbol: "ADA".into(),
         side: OrderSide::Cover,
@@ -382,44 +592,66 @@ fn cover_requires_sufficient_short_units_without_reserving_cash_on_failure() {
         quantity,
         created_at: 3,
     };
-    assert!(session.orders().submit(cover(1.0)).is_err());
-    assert_eq!(session.portfolio().reserved_cash, 0.0);
-    assert!(session.positions().get("ADA").is_none());
+    assert!(orders.submit(cover(1.0)).is_err());
+    assert_eq!(portfolio().reserved_cash, 0.0);
+    assert!(positions.get("ADA").unwrap().is_none());
 
-    let short = limit(&mut session, "ADA", OrderSide::Short, 1.0, 100.0);
-    settle(&mut session, short, execution(1.0, 100.0, 0.0, 2));
-    let portfolio = session.portfolio().clone();
-    assert!(session.orders().submit(cover(1.5)).is_err());
-    assert_eq!(session.portfolio(), &portfolio);
-    assert_eq!(session.orders().pending().count(), 0);
-    let position = session.positions().get("ADA").unwrap();
+    let short = orders
+        .submit(limit("ADA", OrderSide::Short, 1.0, 100.0))
+        .unwrap();
+    orders.fill(short, execution(1.0, 100.0, 0.0, 2)).unwrap();
+    let before = portfolio();
+    assert!(orders.submit(cover(1.5)).is_err());
+    assert_eq!(portfolio(), before);
+    assert_eq!(orders.pending().unwrap().len(), 0);
+    let position = positions.get("ADA").unwrap().unwrap();
     assert_eq!(position.amount, -1.0);
     assert_eq!(position.available_quantity(), 1.0);
     assert_eq!(
-        session.trades().get(short).unwrap().available_quantity(),
+        trades.get(short).unwrap().unwrap().available_quantity(),
         1.0
     );
 }
 
 #[test]
 fn unrelated_pending_exit_does_not_delay_trade_close() {
-    let mut session = TradingSession::new("EUR", 1_000.0).unwrap();
-    let ada_buy = limit(&mut session, "ADA", OrderSide::Buy, 1.0, 100.0);
-    let dot_buy = limit(&mut session, "DOT", OrderSide::Buy, 1.0, 100.0);
-    settle(&mut session, ada_buy, execution(1.0, 100.0, 0.0, 2));
-    settle(&mut session, dot_buy, execution(1.0, 100.0, 0.0, 2));
-    let ada_sell = limit(&mut session, "ADA", OrderSide::Sell, 1.0, 120.0);
-    let dot_sell = limit(&mut session, "DOT", OrderSide::Sell, 1.0, 120.0);
-    settle(&mut session, ada_sell, execution(1.0, 120.0, 0.0, 3));
+    let (container, portfolio_id) = funded_container();
+    let orders = container.order_service(portfolio_id).unwrap();
+    let positions = container.position_service(portfolio_id).unwrap();
+    let trades = container.trade_service(portfolio_id).unwrap();
+    let portfolio = || {
+        container
+            .portfolio_service()
+            .unwrap()
+            .get(portfolio_id)
+            .unwrap()
+    };
+    let ada_buy = orders
+        .submit(limit("ADA", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    let dot_buy = orders
+        .submit(limit("DOT", OrderSide::Buy, 1.0, 100.0))
+        .unwrap();
+    orders.fill(ada_buy, execution(1.0, 100.0, 0.0, 2)).unwrap();
+    orders.fill(dot_buy, execution(1.0, 100.0, 0.0, 2)).unwrap();
+    let ada_sell = orders
+        .submit(limit("ADA", OrderSide::Sell, 1.0, 120.0))
+        .unwrap();
+    let dot_sell = orders
+        .submit(limit("DOT", OrderSide::Sell, 1.0, 120.0))
+        .unwrap();
+    orders
+        .fill(ada_sell, execution(1.0, 120.0, 0.0, 3))
+        .unwrap();
 
     assert_eq!(
-        session.trades().get(ada_buy).unwrap().status(),
+        trades.get(ada_buy).unwrap().unwrap().status(),
         TradeStatus::Closed
     );
-    let dot = session.trades().get(dot_buy).unwrap();
+    let dot = trades.get(dot_buy).unwrap().unwrap();
     assert_eq!(dot.status(), TradeStatus::Open);
     assert_eq!(dot.available_quantity(), 0.0);
-    assert!(session.orders().get(dot_sell).unwrap().status.is_pending());
-    assert_eq!(session.positions().get("DOT").unwrap().cost, 100.0);
-    assert_eq!(session.portfolio().realized_pnl, 20.0);
+    assert!(orders.get(dot_sell).unwrap().status.is_pending());
+    assert_eq!(positions.get("DOT").unwrap().unwrap().cost, 100.0);
+    assert_eq!(portfolio().realized_pnl, 20.0);
 }

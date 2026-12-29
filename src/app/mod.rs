@@ -3,26 +3,32 @@
 mod application;
 mod backtesting;
 mod container;
+mod strategy_data;
 mod trading;
 
 pub use crate::domain::backtesting::{
-    BacktestDateRange, BacktestResult, BacktestWindow, Fill, Study, TradeRepository, Universe,
+    BacktestDateRange, BacktestResult, BacktestWindow, Fill, RunConfiguration, SnapshotInterval,
+    Study, TradeRepository, Universe,
 };
 use crate::domain::backtesting::{BacktestEngine, DataProvider};
+pub use crate::domain::data_provider::{
+    CustomDataPoint, DataSet, DataSource, DataType, MissingDataPolicy, TimeFrame,
+};
 pub use crate::domain::models::{
-    Bar, Execution, Order, OrderId, OrderRequest, OrderSide, OrderStatus, OrderType, Portfolio,
-    Position, Trade, TradeSide, TradeStatus,
+    Bar, Execution, Order, OrderDetails, OrderId, OrderRequest, OrderSide, OrderStatus, OrderType,
+    Portfolio, PortfolioSnapshot, Position, PositionSnapshot, RiskRule, Trade, TradeRiskLevel,
+    TradeSide, TradeStatus, TradeStopLoss, TradeTakeProfit,
 };
 pub use crate::domain::{BacktestError, Result};
 use crate::infrastructure::services::backtesting::VectorBacktestEngine;
 use crate::services::backtesting::run_backtest;
-pub use crate::services::trading::{OrderService, PositionService, TradeService, TradingSession};
+pub use crate::services::market_data::StrategyData;
 pub use crate::strategies::{
-    Comparison, ConfluenceScoreConfig, ConfluenceScoringStrategy, DecisionTrace, DelayMode,
-    GateDecision, GroupAggregation, GroupScore, IndicatorConfig, IndicatorOutputs, IndicatorRule,
-    IndicatorValue, LongRules, LookbackScope, ReadinessPolicy, RuleDecision, ScalingRules,
-    ScoreExpression, Signal, SignalIntent, SignalSeries, SignalSide, StopLoss, Strategy,
-    StrategyContext,
+    Comparison, ConfluenceScoreConfig, ConfluenceScoringEngine, ConfluenceScoringStrategy,
+    DecisionTrace, DelayMode, GateDecision, GroupAggregation, GroupScore, IndicatorConfig,
+    IndicatorExecution, IndicatorOutputs, IndicatorRule, IndicatorValue, LongRules, LookbackScope,
+    PositionSize, ReadinessPolicy, RuleDecision, ScalingRules, Schedule, ScoreExpression, Signal,
+    SignalIntent, SignalSeries, SignalSide, StopLoss, Strategy, StrategyContext,
 };
 pub use application::{App, AppConfig, BacktestMode, create_app};
 pub use backtesting::BacktestingModule;
@@ -52,13 +58,17 @@ impl<P: DataProvider, E: BacktestEngine> Backtester<P, E> {
         Self { data, engine }
     }
 
-    /// Runs `strategy` against the market, window, and capital in `study`.
+    /// Runs `strategy` with a study or explicit per-run settings.
     ///
     /// Returns the fills, equity curve, and decision traces.
     ///
     /// # Errors
     /// Propagates errors from the data provider, engine, or strategy.
-    pub fn run(&self, strategy: &dyn Strategy, study: &Study) -> Result<BacktestResult> {
-        run_backtest(study, strategy, &self.data, &self.engine)
+    pub fn run<'a>(
+        &self,
+        strategy: &dyn Strategy,
+        config: impl Into<RunConfiguration<'a>>,
+    ) -> Result<BacktestResult> {
+        run_backtest(config, strategy, &self.data, &self.engine)
     }
 }

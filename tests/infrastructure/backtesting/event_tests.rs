@@ -56,12 +56,13 @@ fn batch_strategy_sees_only_current_history_and_cannot_fill_on_its_signal_bar() 
         Bar::from_close(4, 20.0),
     ];
     let dir = tempfile::tempdir().unwrap();
-    let mut app = create_app(AppConfig {
+    let config = AppConfig {
         backtest_mode: BacktestMode::EventDriven,
         trading_storage: TradingStorage::Sqlite {
             path: dir.path().join("missing").join("session.sqlite3"),
         },
-    });
+    };
+    let mut app = create_app(config.clone());
     app.add_data_provider(InMemoryOhlcvDataProvider::new(
         bars.into_iter()
             .map(|bar| OhlcvBar {
@@ -77,7 +78,7 @@ fn batch_strategy_sees_only_current_history_and_cannot_fill_on_its_signal_bar() 
     .unwrap();
     let result = app.run_backtest(&strategy, &study).unwrap();
     assert!(matches!(
-        app.trading_session("EUR", 100.0),
+        quantrig_rs::app::AppContainer::from_config(config).portfolio_service(),
         Err(BacktestError::TradingStorage(_))
     ));
     assert_eq!(*strategy.0.borrow(), [2, 3, 4]);
