@@ -1,5 +1,13 @@
 //! Backtest configuration, results, and interfaces for data and execution.
 
+pub mod backtest_executor;
+mod run_configuration;
+pub use backtest_executor::BacktestExecutor;
+pub use run_configuration::{
+    Backend, BacktestRunConfiguration, EventStateBackend, RunConfiguration, ScheduledDeposit,
+    TradingCost,
+};
+
 use super::models::{Bar, PortfolioSnapshot, PositionSnapshot};
 use super::{BacktestError, Result};
 use crate::strategies::{DecisionTrace, Signal};
@@ -77,7 +85,7 @@ pub struct Study {
     pub initial_capital: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SnapshotInterval {
     /// Last available in-window bar of each UTC day.
     #[default]
@@ -88,24 +96,12 @@ pub enum SnapshotInterval {
     StrategyIteration,
 }
 
-/// Per-run settings. Passing a study alone selects daily snapshots.
-#[derive(Clone, Copy, Debug)]
-pub struct RunConfiguration<'a> {
-    pub study: &'a Study,
-    pub snapshot_interval: SnapshotInterval,
-}
-
-impl<'a> From<&'a Study> for RunConfiguration<'a> {
-    fn from(study: &'a Study) -> Self {
-        Self {
-            study,
-            snapshot_interval: SnapshotInterval::default(),
-        }
-    }
-}
-
 /// Supplies historical market data for a backtest.
 pub trait DataProvider {
+    /// Open-stamped candles aligned with the close-stamped execution bars.
+    fn execution_candles(&self) -> Option<&[super::market_data::OhlcvBar]> {
+        None
+    }
     /// Returns a borrowed slice of bars for `universe` through the inclusive
     /// end of `range`, with strictly increasing timestamps. Bars before
     /// `range.start()` may be included as warm-up history.
@@ -116,13 +112,33 @@ pub trait DataProvider {
 }
 
 impl<P: DataProvider + ?Sized> DataProvider for &P {
+    fn execution_candles(&self) -> Option<&[super::market_data::OhlcvBar]> {
+        P::execution_candles(*self)
+    }
     fn bars(&self, universe: &Universe, range: BacktestDateRange) -> Result<&[Bar]> {
         P::bars(*self, universe, range)
     }
 }
 
+/// A strategy and its execution clock in a shared portfolio.
+pub struct ExecutionInput<'a> {
+    pub strategy: &'a dyn Strategy,
+    pub universe: &'a Universe,
+    pub bars: &'a [Bar],
+    pub candles: Option<&'a [super::market_data::OhlcvBar]>,
+}
+
 /// Executes a strategy against supplied historical data.
 pub trait BacktestEngine {
+    fn run_combined(
+        &self,
+        _config: RunConfiguration<'_>,
+        _inputs: &[ExecutionInput<'_>],
+    ) -> Result<BacktestResult> {
+        Err(BacktestError::InvalidInput(
+            "combined strategies require an event engine",
+        ))
+    }
     /// Runs `strategy` with the configuration in `study` on time-ordered
     /// `bars`, which may include warm-up history before the trading window.
     /// Returns the simulated fills, equity curve, and strategy diagnostics.
@@ -138,9 +154,9 @@ pub trait BacktestEngine {
         strategy: &dyn Strategy,
         bars: &[Bar],
     ) -> Result<BacktestResult> {
-        if config.snapshot_interval != SnapshotInterval::default() {
+        if *config.settings != BacktestRunConfiguration::default() {
             return Err(BacktestError::InvalidInput(
-                "engine does not support custom snapshot interval",
+                "engine does not support custom run settings",
             ));
         }
         self.run(config.study, strategy, bars)
@@ -148,8 +164,14 @@ pub trait BacktestEngine {
 }
 
 /// An executed trade, distinct from an intent that may not be filled.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Fill {
+    pub position_id: u64,
+    pub symbol: String,
+    pub strategy_id: String,
+    /// Fee and total adverse price movement in quote currency.
+    pub fee: f64,
+    pub slippage: f64,
     /// Execution timestamp in Unix seconds (UTC).
     pub timestamp: i64,
     pub signal: Signal,
@@ -177,7 +199,7 @@ pub trait TradeRepository {
 }
 
 /// Account value at a particular point in the trading window.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct EquityPoint {
     /// Timestamp in Unix seconds (UTC).
     pub timestamp: i64,
@@ -186,8 +208,19 @@ pub struct EquityPoint {
 }
 
 /// Output from a single backtest run.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct BacktestResult {
+    pub trading_symbol: String,
+    /// Distinguishes a validation run from a vector sweep in a study bundle.
+    pub event_driven: bool,
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// External funding applied to this run, separate from trading profits.
+    pub deposits: Vec<(i64, f64)>,
+    pub signal_events: Vec<SignalEvent>,
+    /// Per-decision state, retained only when requested for an event run.
+    pub run_reports: Vec<RunReport>,
+    /// Storage identifier for explicit retrieval of persisted reports.
+    pub run_id: Option<String>,
     pub study_name: String,
     pub strategy_name: String,
     pub fills: Vec<Fill>,
@@ -198,4 +231,37 @@ pub struct BacktestResult {
     pub final_equity: f64,
     /// Strategy diagnostics, which can include decisions that did not produce fills.
     pub decision_traces: Vec<DecisionTrace>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct SignalEvent {
+    pub timestamp: i64,
+    pub symbol: String,
+    pub signal: Signal,
+    pub source: String,
+    pub reason: String,
+    pub fill_index: Option<usize>,
+}
+
+impl BacktestResult {
+    /// Executed signals have a fill index; rejected signals record the reason instead.
+    pub fn events<'a>(
+        &'a self,
+        symbol: Option<&'a str>,
+        reason: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a SignalEvent> {
+        self.signal_events.iter().filter(move |event| {
+            symbol.is_none_or(|s| s == event.symbol) && reason.is_none_or(|r| r == event.reason)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunReport {
+    pub timestamp: i64,
+    pub cash: f64,
+    pub position: f64,
+    pub equity: f64,
+    pub decision: Signal,
+    pub fill_index: Option<usize>,
 }

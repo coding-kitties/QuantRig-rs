@@ -292,6 +292,7 @@ pub(super) fn timestamp(input: &str) -> Option<i64> {
         .ok()
         .or_else(|| {
             DateTime::parse_from_rfc3339(input)
+                .or_else(|_| DateTime::parse_from_str(input, "%Y-%m-%dT%H:%M:%S%.f%z"))
                 .ok()
                 .map(|date| date.timestamp())
         })

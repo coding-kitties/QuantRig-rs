@@ -24,6 +24,7 @@ pub struct PositionSize {
     symbol: String,
     /// Share of the sizing budget in percentage points, not a decimal fraction.
     percentage: f64,
+    fixed_amount: Option<f64>,
 }
 
 impl PositionSize {
@@ -32,6 +33,16 @@ impl PositionSize {
         Self {
             symbol: symbol.into(),
             percentage,
+            fixed_amount: None,
+        }
+    }
+
+    /// Allocate a fixed amount of quote currency, independent of equity changes.
+    pub fn fixed(symbol: impl Into<String>, amount: f64) -> Self {
+        Self {
+            symbol: symbol.into(),
+            percentage: 100.,
+            fixed_amount: Some(amount),
         }
     }
 }
@@ -39,6 +50,11 @@ impl PositionSize {
 /// Strategy authors own parameters and rules. Each run gets independent scoring,
 /// delay state, indicator histories and decision traces.
 pub trait ConfluenceScoringStrategy {
+    /// User-defined description retained with a run and its checkpoint.
+    fn metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        Default::default()
+    }
+
     /// Stable strategy name used in reports and order metadata.
     fn algorithm_id(&self) -> &str;
     /// Candle interval that drives decisions for the study instrument.
@@ -54,6 +70,10 @@ pub trait ConfluenceScoringStrategy {
     /// Configure protective exits, sizing, cooldowns and exposure limits.
     fn long_rules(&self) -> LongRules {
         LongRules::default()
+    }
+    /// Override the short leg's risk or cooldown policy independently.
+    fn short_rules(&self) -> LongRules {
+        self.long_rules()
     }
     /// Configure staged entries and partial exits. Scale-in cards require these rules.
     fn scaling_rules(&self) -> Option<ScalingRules> {
@@ -152,6 +172,9 @@ impl ConfluenceScoringEngine {
             engine = engine.with_scaling_rules(rules)?;
         }
         engine.sources = sources;
+        engine.short_rules = Some(definition.short_rules());
+        engine.metadata = definition.metadata();
+        engine.fixed_amount = size.fixed_amount;
         engine.validate_strategy()?;
         Ok(engine)
     }

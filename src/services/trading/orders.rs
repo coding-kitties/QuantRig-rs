@@ -211,6 +211,7 @@ impl<'a> OrderService<'a> {
         quantity: f64,
         bar: Bar,
         strategy_id: &str,
+        fee: f64,
     ) -> Result<()> {
         let tx = self.repositories.begin()?;
         // The vector engine must be able to realize an underwater short's loss.
@@ -236,7 +237,7 @@ impl<'a> OrderService<'a> {
             Execution {
                 price: bar.close,
                 quantity,
-                fee: 0.0,
+                fee,
                 timestamp: bar.timestamp,
             },
             allow_cover_deficit,
@@ -423,7 +424,7 @@ impl<'a> OrderService<'a> {
         let mut portfolio = self.repositories.portfolios().get(self.portfolio_id)?;
         PortfolioService::settle(
             &mut portfolio,
-            &order,
+            side,
             notional,
             execution.fee,
             release,

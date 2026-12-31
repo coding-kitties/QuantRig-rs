@@ -13,7 +13,7 @@ use crate::domain::{Result, models::Bar};
 use crate::services::market_data::StrategyData;
 
 /// A batch strategy's action for a bar, including `Hold` for no action.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Signal {
     #[default]
     Hold,
@@ -26,7 +26,9 @@ pub enum Signal {
 }
 
 /// An actionable order direction; no action is represented by no intent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum SignalSide {
     OpenLong,
     CloseLong,
@@ -37,7 +39,7 @@ pub enum SignalSide {
 }
 
 /// A request to trade at the current bar. An engine can decline to fill it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct SignalIntent {
     pub symbol: String,
     pub side: SignalSide,
@@ -51,7 +53,7 @@ pub struct SignalIntent {
 }
 
 /// Explains how a score card reached, or skipped, a decision on one bar.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct DecisionTrace {
     pub card_name: String,
     /// Whether enough indicator information was available to decide.
@@ -75,7 +77,7 @@ pub struct DecisionTrace {
 }
 
 /// Scoring summary for one group within a card.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct GroupScore {
     pub name: String,
     pub matches: usize,
@@ -86,7 +88,7 @@ pub struct GroupScore {
 }
 
 /// A rule's contribution to one scoring group.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct RuleDecision {
     pub name: String,
     pub group: String,
@@ -96,7 +98,7 @@ pub struct RuleDecision {
 }
 
 /// Evaluation of a named requirement or veto expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GateDecision {
     pub name: String,
     pub category: String,
@@ -104,7 +106,7 @@ pub struct GateDecision {
 }
 
 /// Snapshot of a named indicator output at the evaluated bar.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct IndicatorValue {
     pub indicator: String,
     pub output: String,
@@ -124,6 +126,18 @@ pub struct SignalSeries {
 
 /// Supplies batch signals or position-aware intents to a backtest engine.
 pub trait Strategy {
+    fn strategy_metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        Default::default()
+    }
+    fn fixed_amount(&self) -> Option<f64> {
+        None
+    }
+
+    /// Include parameters and code revisions here when reusing a name for different logic.
+    fn checkpoint_key(&self) -> String {
+        self.name().to_owned()
+    }
+
     /// Declarative strategies are compiled once per run, before data is fetched.
     fn confluence_definition(&self) -> Option<&dyn ConfluenceScoringStrategy> {
         None
@@ -174,6 +188,11 @@ pub trait Strategy {
     /// Returns exit, exposure, and sizing rules; optional controls are unset by default.
     fn long_rules(&self) -> LongRules {
         LongRules::default()
+    }
+
+    /// Short entries and protective thresholds default to the long policy.
+    fn short_rules(&self) -> LongRules {
+        self.long_rules()
     }
 
     /// Returns optional staged-position rules; `None` by default.
@@ -253,6 +272,8 @@ pub trait Strategy {
 /// A snapshot of the engine's position state before acting on the current bar.
 #[derive(Clone, Debug, Default)]
 pub struct StrategyContext {
+    /// Let the simulator resolve reversals, hedges and rejected entries.
+    pub evaluate_entry_signals: bool,
     pub symbol: String,
     /// Zero-based index into the full bar history, including warm-up.
     pub bar_index: usize,
@@ -314,6 +335,8 @@ impl ScalingRules {
 /// both long and short positions despite the type's name.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LongRules {
+    /// Minimum bars from opening this leg to a discretionary close. Protective orders bypass it.
+    pub exit_cooldown_bars: usize,
     /// Gain relative to the entry close, expressed as a fraction.
     pub take_profit: Option<f64>,
     /// Optional adverse price move that triggers a full close.

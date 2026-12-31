@@ -243,30 +243,8 @@ impl<'a> TradeService<'a> {
             } else {
                 remaining.min(*reserved)
             };
-            let share = if near(quantity, lot.remaining_quantity) {
-                1.0
-            } else {
-                quantity / lot.remaining_quantity
-            };
-            let cost = lot.remaining_cost * share;
-            let entry_fee = lot.remaining_entry_fees * share;
-            let exit_fee = execution.fee * (quantity / execution.quantity);
-            let value = quantity * execution.price;
-            let pnl = match lot.side {
-                TradeSide::Long => value - cost,
-                TradeSide::Short => cost - value,
-            } - entry_fee
-                - exit_fee;
-            lot.remaining_quantity = subtract(lot.remaining_quantity, quantity);
-            lot.remaining_cost = subtract(lot.remaining_cost, cost);
-            lot.remaining_entry_fees = subtract(lot.remaining_entry_fees, entry_fee);
+            let (cost, pnl) = Self::settle_exit(&mut lot, execution, quantity);
             lot.reserved_quantity = subtract(lot.reserved_quantity, quantity);
-            lot.realized_pnl += pnl;
-            lot.total_fees += exit_fee;
-            lot.update_price(execution.price, execution.timestamp);
-            if lot.remaining_quantity == 0.0 {
-                lot.close(execution.timestamp);
-            }
             *reserved = subtract(*reserved, quantity);
             remaining = subtract(remaining, quantity);
             settlement.cost_basis += cost;
@@ -285,5 +263,33 @@ impl<'a> TradeService<'a> {
         Err(BacktestError::InvalidInput(
             "fill exceeds reserved exit quantity",
         ))
+    }
+
+    /// Allocate the same share of entry cost and fees for live and replayed exits.
+    pub(crate) fn settle_exit(lot: &mut Trade, execution: Execution, quantity: f64) -> (f64, f64) {
+        let share = if near(quantity, lot.remaining_quantity) {
+            1.0
+        } else {
+            quantity / lot.remaining_quantity
+        };
+        let cost = lot.remaining_cost * share;
+        let entry_fee = lot.remaining_entry_fees * share;
+        let exit_fee = execution.fee * (quantity / execution.quantity);
+        let value = quantity * execution.price;
+        let pnl = match lot.side {
+            TradeSide::Long => value - cost,
+            TradeSide::Short => cost - value,
+        } - entry_fee
+            - exit_fee;
+        lot.remaining_quantity = subtract(lot.remaining_quantity, quantity);
+        lot.remaining_cost = subtract(lot.remaining_cost, cost);
+        lot.remaining_entry_fees = subtract(lot.remaining_entry_fees, entry_fee);
+        lot.realized_pnl += pnl;
+        lot.total_fees += exit_fee;
+        lot.update_price(execution.price, execution.timestamp);
+        if lot.remaining_quantity == 0.0 {
+            lot.close(execution.timestamp);
+        }
+        (cost, pnl)
     }
 }

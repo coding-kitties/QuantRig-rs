@@ -1,14 +1,10 @@
-use super::strategy_data::WithData;
 use super::{
     AppContainer, BacktestDateRange, BacktestError, BacktestResult, BacktestingModule, DataSource,
     Result, RunConfiguration, Strategy, TradingStorage, Universe,
 };
 use crate::domain::data_provider::DataProvider;
 use crate::domain::market_data::OhlcvDataProvider;
-use crate::services::market_data::{
-    DataProviderService, PreparedMarketData, PreparedMarketDataContext,
-};
-use crate::strategies::ConfluenceScoringEngine;
+use crate::services::market_data::{DataProviderService, PreparedMarketData};
 
 /// Selects when backtest intents execute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,7 +12,7 @@ pub enum BacktestMode {
     /// Executes at the signal bar's close.
     #[default]
     Vector,
-    /// Executes at the next available bar's close.
+    /// Executes at the next candle open, or next close on close-only feeds.
     EventDriven,
 }
 
@@ -44,6 +40,35 @@ pub struct App {
 }
 
 impl App {
+    /// Screen each strategy after every independent window, then filter complete histories.
+    pub fn run_backtest_windows(
+        &self,
+        strategies: &[&dyn Strategy],
+        studies: &[super::Study],
+        settings: &super::BacktestRunConfiguration,
+        window_filter: impl Fn(&BacktestResult) -> bool,
+        final_filter: impl Fn(&[BacktestResult]) -> bool,
+    ) -> Result<Vec<Vec<BacktestResult>>> {
+        crate::services::backtesting::run_windows(
+            strategies,
+            studies,
+            window_filter,
+            final_filter,
+            |active, study| self.run_backtests(active, settings.for_study(study)),
+        )
+    }
+
+    /// Share one event portfolio across distinct instruments on the same candle clock.
+    pub fn run_combined_backtest<'a>(
+        &self,
+        strategies: &[&dyn super::ConfluenceScoringStrategy],
+        config: impl Into<RunConfiguration<'a>>,
+    ) -> Result<BacktestResult> {
+        self.container
+            .batch(config.into(), None)?
+            .combined(strategies)
+    }
+
     /// Register a default execution feed whose timestamps already represent decisions.
     pub fn add_data_provider(&mut self, provider: impl OhlcvDataProvider + 'static) -> Result<()> {
         self.add_ohlcv_provider("default", provider)
@@ -121,67 +146,28 @@ impl App {
         strategies: &[&dyn Strategy],
         config: impl Into<RunConfiguration<'a>>,
     ) -> Result<Vec<BacktestResult>> {
-        if strategies.is_empty() {
-            return Err(BacktestError::InvalidInput(
-                "at least one strategy is required",
-            ));
-        }
-        let config = config.into();
-        let study = config.study;
-        let range = study.window.fetch_range()?;
-        let providers = &self.container.data_providers;
-        let mut cache = PreparedMarketDataContext::new(providers, usize::MAX)?;
-        let mut default_data = None;
-        strategies
-            .iter()
-            .map(|strategy| {
-                let mut scoring = strategy
-                    .confluence_definition()
-                    .map(|definition| {
-                        ConfluenceScoringEngine::compile(definition, Some(&study.universe))
-                    })
-                    .transpose()?;
-                let (sources, selected) = if let Some(engine) = &scoring {
-                    let selected = engine.execution_source();
-                    if self
-                        .execution_source
-                        .as_ref()
-                        .is_some_and(|explicit| explicit != selected)
-                    {
-                        return Err(BacktestError::InvalidInput(
-                            "execution source conflicts with strategy schedule",
-                        ));
-                    }
-                    (engine.data_sources(), Some(selected))
-                } else {
-                    let mut sources = strategy.data_sources();
-                    sources.extend(self.execution_source.iter().cloned());
-                    (sources, self.execution_source.as_ref())
-                };
-                let (inputs, execution) =
-                    cache.prepare_strategy(&sources, range, &study.universe, selected)?;
-                let data = if let Some(id) = execution {
-                    inputs.execution_data(&id)?
-                } else if let Some(ref data) = default_data {
-                    data
-                } else {
-                    default_data.insert(providers.prepare("default", &study.universe, range)?)
-                };
-                let backtester = self.container.backtester(data);
-                let strategy: &dyn Strategy = if let Some(engine) = &mut scoring {
-                    engine.prepare(data.history(), Some(&inputs))?;
-                    engine
-                } else {
-                    *strategy
-                };
-                backtester.run(
-                    &WithData {
-                        strategy,
-                        data: &inputs,
-                    },
-                    config,
-                )
-            })
-            .collect()
+        self.run_batch(strategies, config)?.into_iter().collect()
+    }
+
+    /// Keep individual failures when continuing a sequential batch.
+    pub fn run_batch<'a>(
+        &self,
+        strategies: &[&dyn Strategy],
+        config: impl Into<RunConfiguration<'a>>,
+    ) -> Result<Vec<Result<BacktestResult>>> {
+        self.container
+            .batch(config.into(), self.execution_source.as_ref())?
+            .sequential(strategies)
+    }
+
+    /// Run thread-safe strategies in bounded workers, preserving input order.
+    pub fn run_backtests_parallel<'a>(
+        &self,
+        strategies: &[&(dyn Strategy + Sync)],
+        config: impl Into<RunConfiguration<'a>>,
+    ) -> Result<Vec<Result<BacktestResult>>> {
+        self.container
+            .batch(config.into(), self.execution_source.as_ref())?
+            .parallel(strategies)
     }
 }

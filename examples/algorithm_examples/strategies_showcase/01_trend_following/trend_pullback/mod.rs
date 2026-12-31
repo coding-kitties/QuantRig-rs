@@ -61,6 +61,7 @@ impl ConfluenceScoringStrategy for TrendPullbackStrategy {
             take_profit: Some(0.03),
             stop_loss: Some(StopLoss::Trailing(0.02)),
             entry_cooldown_bars: 3,
+            exit_cooldown_bars: 0,
             max_exposure: Some(0.50),
             size_from_equity: true,
         }

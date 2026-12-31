@@ -38,13 +38,13 @@ fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 
-fn near(left: f64, right: f64) -> bool {
+pub(crate) fn near(left: f64, right: f64) -> bool {
     left.is_finite()
         && right.is_finite()
         && (left - right).abs() <= 8.0 * f64::EPSILON * left.abs().max(right.abs())
 }
 
-fn subtract(total: f64, used: f64) -> f64 {
+pub(crate) fn subtract(total: f64, used: f64) -> f64 {
     if near(total, used) { 0.0 } else { total - used }
 }
 

@@ -202,7 +202,7 @@ fn both_engines_share_inputs_and_respect_publication_and_execution_times() -> Re
     };
     for (backtest_mode, fill_time) in [
         (BacktestMode::Vector, 120),
-        (BacktestMode::EventDriven, 180),
+        (BacktestMode::EventDriven, 120),
     ] {
         let mut app = create_app(AppConfig {
             backtest_mode,

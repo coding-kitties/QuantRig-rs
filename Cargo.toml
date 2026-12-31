@@ -7,20 +7,26 @@ edition = "2024"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1"
+flate2 = "1"
 parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 shaku = "0.6.2"
+sha2 = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 ureq = "2"
 url = "2"
 
-[dev-dependencies]
 tempfile = "3"
 
 [[example]]
 name = "trend_following"
 path = "examples/algorithm_examples/strategies_showcase/01_trend_following/main.rs"
+
+[[test]]
+name = "scenarios"
+path = "tests/scenarios/main.rs"
 
 [[test]]
 name = "backtesting"

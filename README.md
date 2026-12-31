@@ -40,15 +40,16 @@ ranges share prepared data within that batch, not across unrelated runs.
 
 Passing `&study` captures portfolio and position snapshots at the final
 in-window bar of each UTC day, including the last partial day. To change the
-interval for one run, pass a `RunConfiguration` instead:
+interval for one run, bind `BacktestRunConfiguration` to the study:
 
 ```rust
-use quantrig_rs::app::{RunConfiguration, SnapshotInterval};
+use quantrig_rs::app::{BacktestRunConfiguration, SnapshotInterval};
 
-let report = app.run_backtest(&strategy, RunConfiguration {
-    study: &study,
+let settings = BacktestRunConfiguration {
     snapshot_interval: SnapshotInterval::EveryTransaction,
-})?;
+    ..Default::default()
+};
+let report = app.run_backtest(&strategy, settings.for_study(&study))?;
 ```
 
 `EveryTransaction` captures each settled fill, not its temporary reservation.
@@ -63,14 +64,14 @@ those bindings, use `App::with_backtesting` with a `BacktestingModule`
 configured via `with_engine` or `with_trade_repository`.
 The default engine creates a fresh trade repository for each simulation, even
 when reusing the same container or backtester. This repository records the
-strategy-facing fills; order and portfolio accounting live in a separate
-set of run-local repositories. `Backtester::new` and `Backtester::with_engine` still work
+strategy-facing fills; native accounting retains only balances and open FIFO
+lots. `Backtester::new` and `Backtester::with_engine` still work
 without a container.
 
 See [the application integration tests](tests/app/backtesting.rs) for a complete strategy and
 call site, and [the confluence tests](tests/strategies/confluence_scoring.rs) for the
-score-card strategy. The engine supports one asset per study, fills at the
-signal bar's close, and reports fills and equity without fees or slippage.
+score-card strategy. The vector engine supports one asset per study, fills at the
+signal bar's close, and uses zero fees and slippage unless configured.
 Earlier bars can warm up a strategy but cannot produce fills. This crate does
 not include UI, tables, or charts.
 
@@ -79,13 +80,90 @@ not include UI, tables, or charts.
 The vector engine remains the default. For next-bar execution, opt in with
 `create_app(AppConfig { backtest_mode: BacktestMode::EventDriven, ..AppConfig::default() })`.
 
-At each in-window close, the event engine settles the previous bar's intent,
-marks equity, then invokes the strategy with history through that bar and the
-updated position. Strategy and risk intents execute at the next available
-close, not the next open (bars have no open price). Warm-up bars feed indicator
-history but do not place orders, and the final bar cannot generate a fill for
-its own intent. This engine does not port Python's scheduling or multi-asset
-orchestration.
+The event engine executes the previous decision at the next indexed OHLCV
+open, or at the next close for a close-only feed. It then marks equity at
+the close and evaluates the next decision with the updated position.
+Adjacent candles can have the same decision and fill timestamp but different
+prices. Warm-up decisions never queue orders. The last decision cannot fill
+without another candle. `EventStateBackend` selects native Rust (default),
+in-memory repositories, or an isolated SQLite database.
+
+`app.run_combined_backtest(&[&btc, &dot], &study)` runs declarative strategies
+against **one cash balance**. Use distinct symbols, matching market and quote,
+and aligned candle timestamps. Register a named provider for each instrument.
+Fills are attributed to the originating strategy and settled in input order.
+Combined runs are sequential, event-only and in-memory: single-symbol report
+capture and storage directories are not supported for this entry point.
+
+### Backtest scenarios
+
+Run `cargo test --locked --test scenarios` or select a suite, for example
+`cargo test --locked --test scenarios -- vector_vs_event_backtests`.
+The [scenario tests](tests/scenarios/) exercise the public app with
+`ConfluenceScoringStrategy` definitions and offline [OHLCV fixtures](tests/resources/).
+The [event adapter tests](tests/infrastructure/backtesting/event_tests.rs)
+separately cover custom callbacks and close-only feeds.
+
+| Scenario | Rust behavior |
+| --- | --- |
+| [Deterministic P&L](tests/scenarios/test_deterministic_pnl_scenarios.rs) | `PositionSize::fixed` uses quote currency even when dynamic sizing is enabled. `protective_orders` fills crossed thresholds rather than waiting for another decision. |
+| [Protection](tests/scenarios/test_strategy_with_stop_losses_take_profits.rs) | Set `long_rules` and optionally `short_rules`. The latter inherits the former by default. Entry and exit cooldowns count execution bars. A protective exit bypasses discretionary exit cooldowns. |
+| [Hedging](tests/scenarios/vector_vs_event_backtests/test_hedge_mode.rs) | `hedge_mode` keeps independent FIFO lots, stops, profit targets and cooldowns. Requires native accounting. Long entries get first use of available cash; short proceeds cannot fund another position. |
+| [Costs](tests/scenarios/test_strategy_with_trading_costs.rs) | `trading_costs` uses percentage points (0.1 means 0.1%). Symbol overrides market. Vector entries deduct fees from the budget; event orders size at the reference price and pay fees on the slipped fill, subject to available cash. |
+| [Deposits](tests/scenarios/vectorized_backtests/test_deposit_schedule.rs) | `deposit_schedule` accepts one-off UTC timestamps and recurring intervals in seconds. The first recurrence is one interval after trading starts. Funding is not profit. |
+| [Window filters](tests/scenarios/vectorized_backtests/test_window_and_final_filters.rs) | `run_backtest_windows` screens each result before running surviving strategies on the next independent study. The final predicate sees all accepted windows for one strategy. |
+| [Study reuse](tests/scenarios/vector_vs_event_backtests/test_study_reuse_merge_into_same_bundle.rs) | After workers finish, `services::backtesting::merge_study` merges identified runs with the same study name into a native compressed JSON archive. Use `load_study` to reload. Use one writer per study. This is not Python `.obtf` interchange. |
+
+`BacktestResult::events` filters executed and rejected signals by symbol and
+reason. `orders()` and `trades()` reconstruct domain records on demand from
+fills, keeping detailed order snapshots out of the simulation loop. Trade
+prices reflect executions, not a replay of every intervening market tick.
+
+### Batches and resource limits
+
+`App` creates one executor per batch. Its resource monitor admits work and
+recycles scoped workers. Providers run on the coordinator; strategies share
+immutable histories but not accounting or scoring state.
+
+```rust
+let settings = BacktestRunConfiguration {
+    n_workers: Some(-1),
+    memory_budget_mb: Some(2048),
+    min_available_memory_mb: Some(512),
+    ..Default::default()
+};
+let results = app.run_backtests_parallel(&[&first, &second], settings.for_study(&study))?;
+for result in results {
+    println!("{}", result?.final_equity);
+}
+```
+
+`run_backtests_parallel` requires `Sync` strategies. Set `n_workers` to a
+positive bound, `-1` for available CPU parallelism, or `None`/`0` for serial
+execution. Workers recycle after `max_tasks_per_child` tasks (default 16).
+`run_batch` accepts non-`Sync` strategies sequentially. Both APIs return
+per-strategy results in input order. With `continue_on_error` disabled the
+batch stops on error. Resource errors always stop admission.
+
+Windows, macOS and Linux use process RSS and available memory for soft
+limits (MiB). Sampling during simulation is periodic, not an allocation cap.
+`hard_memory_limit_mb` requires an existing Linux cgroup v2 cap with swap
+disabled. Other platforms reject this option rather than silently weakening it.
+
+`BacktestRunConfiguration::from_env()` reads `IAF_BACKTEST_*` settings,
+including `STORAGE_DIRECTORY`, `N_WORKERS`, and `SNAPSHOT_INTERVAL`.
+Native backends accept `rust` or `auto`, not `python`. Indexed inputs fill
+interior gaps with the previous close and zero volume unless `fill_missing_data`
+is disabled or the source rejects gaps. To skip initialization use `Backtester`
+with prepared data. Writing synthetic rows to a CCXT cache is unsupported.
+
+Set `backtest_storage_directory` to enable compressed checkpoints. Resume
+checks the prepared inputs, study and strategy settings, so providers are
+still needed. Change `algorithm_id` when changing calculator logic or captured
+parameters. `signal_storage_directory` enables signal archives. Sequential
+event runs with `capture_run_reports` replay even when checkpointed; set
+`persist_run_reports` to retain them. Use the returned `run_id` with
+`services::backtesting::{load_signals, load_run_reports}`.
 
 ## Simulating an order lifecycle
 
@@ -122,13 +200,12 @@ positions, and cash together. Each `Execution` describes only newly filled
 units and their fee in the portfolio's quote currency; it is not a cumulative
 exchange update. Netting allows long or short holdings per symbol, not both.
 `Position::hedged` can represent both legs for reporting, but the order
-service still enforces netting. Use `process_bar` for standalone order matching against bars. The vector
-engine still executes strategy signals at the signal bar's close, with no
-fees or slippage. `TradeService` tracks stops and profit targets against
+service still enforces netting. Use `process_bar` for standalone order matching
+against bars. `TradeService` tracks stops and profit targets against
 reported prices. `triggered_trades` reports available lots, but does not
-submit exits. Live exchange reconciliation and hedge execution are not supported.
+submit exits. Live exchange reconciliation and standalone hedged orders are not supported.
 
-Backtests always use fresh in-memory repositories. Standalone services default
+Backtests always use isolated state. Standalone services default
 to SQLite and open `trading.sqlite3` in the working directory on first use.
 To set a different database path:
 
@@ -164,7 +241,7 @@ under `tests/` by the layer under test.
 The Python domain test port covers behavior already present in Rust:
 trading models, intraday backtest boundaries, and confluence scoring and
 signal masks. It does not include Python-specific coercion, dataframe or
-exchange adapters, saved bundles or reports, or unimplemented analytics
+exchange adapters, Python-specific bundle formats, or unimplemented analytics
 such as optimization, Monte Carlo analysis, and factor pipelines.
 
 ## Standalone CRUD repositories
@@ -270,7 +347,7 @@ the full CCXT exchange catalog. Yahoo uses unadjusted chart prices.
 
 Use `add_data_provider` for a single feed already timestamped at decision
 time. For open-stamped candles, register a named adapter and declare its
-timeframe. The engine then executes at candle close, not at the open:
+timeframe. Decisions use closed candles in both modes:
 
 ```rust
 use quantrig_rs::app::{DataSource, DataType, TimeFrame};
@@ -286,7 +363,7 @@ app.set_execution_source(prices)?;
 
 Override `Strategy::data_sources` to declare additional `DataSource` values.
 They may use different instruments and timeframes, but only the study
-instrument trades. Without an explicit execution source or default feed,
+instrument trades in a single-strategy run. Without an explicit execution source or default feed,
 the finest matching declared candle series drives the strategy.
 `register_data_provider(id, priority, provider)` accepts implementations of
 `domain::data_provider::DataProvider`. Lower priorities win, then earlier
@@ -334,5 +411,7 @@ history: calculations must be causal at each row. Secondary indicators use
 this mode and align by completed candle time, not row index. The default
 `PerBar` mode recalculates on the visible execution prefix.
 
-The showcase checks reference signal summaries and fills. Protective exits
-and trailing peaks use closes, not intrabar prices.
+The showcase checks reference signal summaries and fills. By default risk
+decisions use closes. With `protective_orders` enabled, stops and targets use
+the candle range and trailing levels use the previous favorable close. If
+both levels are touched in one candle, the stop takes priority.

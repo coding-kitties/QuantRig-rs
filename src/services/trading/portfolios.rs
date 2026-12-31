@@ -1,4 +1,4 @@
-use crate::domain::models::{Order, Portfolio, Position};
+use crate::domain::models::{OrderSide, Portfolio, Position};
 use crate::domain::repositories::{OrderQuery, PortfolioQuery, RepositoryProvider};
 use crate::domain::{BacktestError, Result};
 
@@ -110,17 +110,16 @@ impl<'a> PortfolioService<'a> {
     }
 
     /// Apply only this execution's cash movement, not the cumulative filled value.
-    pub(super) fn settle(
+    pub(crate) fn settle(
         portfolio: &mut Portfolio,
-        order: &Order,
+        side: OrderSide,
         notional: f64,
         fee: f64,
         release: f64,
         realized_pnl: f64,
         allow_cover_deficit: bool,
     ) -> Result<()> {
-        use crate::domain::models::OrderSide;
-        let buys = matches!(order.request.side, OrderSide::Buy | OrderSide::Cover);
+        let buys = matches!(side, OrderSide::Buy | OrderSide::Cover);
         let payment = if buys { notional } else { -notional } + fee;
         let available = super::subtract(portfolio.available_cash + release, payment);
         if buys && available < 0.0 && !allow_cover_deficit {
@@ -132,6 +131,6 @@ impl<'a> PortfolioService<'a> {
         portfolio.reserved_cash = super::subtract(portfolio.reserved_cash, release);
         portfolio.realized_pnl += realized_pnl;
         portfolio.fees += fee;
-        portfolio.record_fill(order.request.side, notional)
+        portfolio.record_fill(side, notional)
     }
 }

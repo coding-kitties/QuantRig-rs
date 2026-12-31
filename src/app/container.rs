@@ -88,6 +88,19 @@ impl AppContainer {
         Backtester::with_engine(data, ResolvedEngine(self.bindings.resolve()))
     }
 
+    pub(super) fn batch<'a>(
+        &'a self,
+        config: RunConfiguration<'a>,
+        source: Option<&'a super::DataSource>,
+    ) -> Result<crate::services::backtesting::BatchExecutor<'a>> {
+        crate::services::backtesting::BatchExecutor::new(
+            config,
+            &self.data_providers,
+            source,
+            self.bindings.resolve_ref() as &dyn EngineBinding,
+        )
+    }
+
     // Delay file access until a standalone service is requested. Failed opens can retry.
     fn repositories(&self) -> Result<&dyn RepositoryProvider> {
         if let Some(repositories) = self.repositories.get() {

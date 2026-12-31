@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-
+mod support;
 use quantrig_rs::{
     app::{
         BacktestDateRange, BacktestError, BacktestWindow, Backtester, Bar, Comparison,
@@ -9,6 +8,8 @@ use quantrig_rs::{
     },
     infrastructure::data_providers::InMemoryDataProvider,
 };
+use std::collections::BTreeMap;
+use support::{card, indicator};
 
 fn bars(closes: &[f64]) -> Vec<Bar> {
     closes
@@ -21,39 +22,6 @@ fn bars(closes: &[f64]) -> Vec<Bar> {
             low: *close - 1.0,
         })
         .collect()
-}
-
-fn indicator() -> IndicatorConfig {
-    IndicatorConfig::from_parts("close", 1, |bars| {
-        Ok(BTreeMap::from([(
-            "value".to_owned(),
-            bars.iter().map(|bar| bar.close).collect(),
-        )]))
-    })
-    .unwrap()
-}
-
-fn card(
-    id: &str,
-    side: SignalSide,
-    threshold: f64,
-    comparison: Comparison,
-) -> ConfluenceScoreConfig {
-    let rule = IndicatorRule::from_parts(
-        "close",
-        "value",
-        threshold,
-        comparison,
-        BTreeMap::from([("primary".to_owned(), 1.0)]),
-    )
-    .unwrap();
-    let rules = BTreeMap::from([("trigger".to_owned(), rule)]);
-    let thresholds = BTreeMap::from([("primary".to_owned(), 1.0)]);
-    if side == SignalSide::ScaleIn {
-        ConfluenceScoreConfig::scale_in(id, 0, rules, thresholds).unwrap()
-    } else {
-        ConfluenceScoreConfig::from_parts(id, side, rules, thresholds).unwrap()
-    }
 }
 
 fn study(bars: &[Bar]) -> Study {
@@ -141,9 +109,9 @@ fn declarative_strategy_precomputes_once_per_run_and_sizes_from_percentage() {
 
     let mut study = study(&bars(&[1.0, 2.0]));
     study.window.train_range = BacktestDateRange::new(120, 240).unwrap();
-    for (backtest_mode, expected_time) in [
-        (BacktestMode::Vector, 120),
-        (BacktestMode::EventDriven, 180),
+    for (backtest_mode, price, quantity) in [
+        (BacktestMode::Vector, 10.0, 2.0),
+        (BacktestMode::EventDriven, 8.0, 2.5),
     ] {
         let mut app = create_app(AppConfig {
             backtest_mode,
@@ -153,10 +121,10 @@ fn declarative_strategy_precomputes_once_per_run_and_sizes_from_percentage() {
             [0, 60, 120, 180]
                 .map(|timestamp| OhlcvBar {
                     timestamp,
-                    open: 10.0,
+                    open: 8.0,
                     close: 10.0,
                     high: 10.0,
-                    low: 10.0,
+                    low: 8.0,
                     volume: 0.0,
                 })
                 .to_vec(),
@@ -171,8 +139,12 @@ fn declarative_strategy_precomputes_once_per_run_and_sizes_from_percentage() {
             assert_eq!(strategy.calls.load(Ordering::Relaxed), run);
             assert_eq!(report.fills.len(), 1);
             assert_eq!(
-                (report.fills[0].timestamp, report.fills[0].quantity),
-                (expected_time, 2.0)
+                (
+                    report.fills[0].timestamp,
+                    report.fills[0].price,
+                    report.fills[0].quantity
+                ),
+                (120, price, quantity)
             );
         }
         strategy.frame = TimeFrame::Day;

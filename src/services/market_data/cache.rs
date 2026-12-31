@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::mem::size_of_val;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::prepared::History;
 use super::{DataProviderIndex, DataProviderService, PreparedData};
@@ -20,7 +20,7 @@ pub struct PreparedMarketDataStats {
 }
 
 struct Entry {
-    history: Rc<History>,
+    history: Arc<History>,
     bytes: usize,
     last_read: usize,
 }
@@ -28,6 +28,7 @@ struct Entry {
 /// An immutable provider catalog scopes cache keys. Drop the context to refresh
 /// remote inputs; eviction never invalidates a strategy's borrowed history.
 pub struct PreparedMarketDataContext<'a> {
+    pub(crate) fill_missing_data: bool,
     providers: &'a DataProviderIndex<'a>,
     entries: HashMap<(DataSource, i64, i64), Entry>,
     max_bytes: usize,
@@ -42,6 +43,7 @@ impl<'a> PreparedMarketDataContext<'a> {
             ));
         }
         Ok(Self {
+            fill_missing_data: false,
             providers,
             max_bytes,
             entries: HashMap::new(),
@@ -118,8 +120,8 @@ impl<'a> PreparedMarketDataContext<'a> {
         &mut self,
         source: &DataSource,
         range: BacktestDateRange,
-        load: impl FnOnce() -> Result<Rc<History>>,
-    ) -> Result<Rc<History>> {
+        load: impl FnOnce() -> Result<Arc<History>>,
+    ) -> Result<Arc<History>> {
         let key = (source.clone(), range.start(), range.end());
         let last_read = self.stats.hits + self.stats.misses;
         if let Some(entry) = self.entries.get_mut(&key) {

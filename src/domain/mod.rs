@@ -11,6 +11,12 @@ use std::{error::Error, fmt};
 /// A failure while configuring or running a backtest.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BacktestError {
+    /// Invalid environment or run settings.
+    Configuration(String),
+    /// Resource admission failed or could not be verified.
+    Resource(String),
+    /// Backtest history or checkpoint I/O failed.
+    BacktestStorage(String),
     /// Invalid configuration, market data, or strategy output, with a diagnostic.
     InvalidInput(&'static str),
     /// Data is unavailable for the requested universe or trading window.
@@ -30,6 +36,9 @@ pub enum BacktestError {
 impl fmt::Display for BacktestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Configuration(message) => write!(f, "backtest configuration: {message}"),
+            Self::Resource(message) => write!(f, "backtest resources: {message}"),
+            Self::BacktestStorage(message) => write!(f, "backtest storage: {message}"),
             Self::InvalidInput(message) => f.write_str(message),
             Self::NoData => f.write_str("no bars in the backtest window"),
             Self::SignalCount { expected, actual } => {

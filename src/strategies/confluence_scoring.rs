@@ -140,6 +140,9 @@ impl fmt::Debug for IndicatorConfig {
         f.debug_struct("IndicatorConfig")
             .field("id", &self.id)
             .field("minimum_history", &self.minimum_history)
+            .field("source", &self.source)
+            .field("columns", &self.columns)
+            .field("execution", &self.execution)
             .finish_non_exhaustive()
     }
 }
@@ -589,6 +592,8 @@ impl ConfluenceScoreConfig {
 /// records decisions for diagnostics and keeps delay state across bars.
 #[derive(Clone, Debug)]
 pub struct ConfluenceScoringEngine {
+    metadata: serde_json::Map<String, serde_json::Value>,
+    fixed_amount: Option<f64>,
     name: String,
     symbol: String,
     sources: Vec<DataSource>,
@@ -597,6 +602,7 @@ pub struct ConfluenceScoringEngine {
     cards: Vec<ConfluenceScoreConfig>,
     position_fraction: f64,
     long_rules: LongRules,
+    short_rules: Option<LongRules>,
     scaling_rules: Option<ScalingRules>,
     decision_log: RefCell<Vec<DecisionTrace>>,
     delay_states: RefCell<BTreeMap<String, DelayState>>,
@@ -626,6 +632,8 @@ impl ConfluenceScoringEngine {
         cards: Vec<ConfluenceScoreConfig>,
     ) -> Result<Self> {
         let strategy = Self {
+            metadata: Default::default(),
+            fixed_amount: None,
             name: name.into(),
             symbol: symbol.into(),
             sources: Vec::new(),
@@ -634,6 +642,7 @@ impl ConfluenceScoringEngine {
             cards,
             position_fraction: 1.0,
             long_rules: LongRules::default(),
+            short_rules: None,
             scaling_rules: None,
             decision_log: RefCell::new(Vec::new()),
             delay_states: RefCell::new(BTreeMap::new()),
@@ -1040,6 +1049,20 @@ impl ConfluenceScoringEngine {
 }
 
 impl Strategy for ConfluenceScoringEngine {
+    fn short_rules(&self) -> LongRules {
+        self.short_rules.unwrap_or(self.long_rules)
+    }
+    fn strategy_metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.metadata.clone()
+    }
+    fn fixed_amount(&self) -> Option<f64> {
+        self.fixed_amount
+    }
+
+    fn checkpoint_key(&self) -> String {
+        format!("{}:{:?}:{:?}", self.name(), self.indicators, self.cards)
+    }
+
     fn data_sources(&self) -> Vec<DataSource> {
         self.sources.clone()
     }
@@ -1123,7 +1146,13 @@ impl Strategy for ConfluenceScoringEngine {
         bars: &[Bar],
         context: &StrategyContext,
     ) -> Result<Vec<SignalIntent>> {
-        let values = self.evaluate_indicators(bars)?;
+        let calculated;
+        let values = if self.precomputed.len() == self.indicators.len() {
+            &self.precomputed
+        } else {
+            calculated = self.evaluate_indicators(bars)?;
+            &calculated
+        };
         let mut intents = Vec::new();
         let mut delay_states = self.delay_states.borrow_mut();
         let mut decision_log = self.decision_log.borrow_mut();
@@ -1145,10 +1174,16 @@ impl Strategy for ConfluenceScoringEngine {
                 SignalSide::ScaleIn if context.long_units <= 0.0 => {
                     Some("confluence.scale_in_requires_position")
                 }
-                SignalSide::OpenLong if context.long_units > 0.0 || context.short_units > 0.0 => {
+                SignalSide::OpenLong
+                    if !context.evaluate_entry_signals
+                        && (context.long_units > 0.0 || context.short_units > 0.0) =>
+                {
                     Some("confluence.open_long_position_exists")
                 }
-                SignalSide::OpenShort if context.long_units > 0.0 || context.short_units > 0.0 => {
+                SignalSide::OpenShort
+                    if !context.evaluate_entry_signals
+                        && (context.short_units > 0.0 || context.long_units > 0.0) =>
+                {
                     Some("confluence.open_short_position_exists")
                 }
                 SignalSide::ScaleIn
@@ -1186,7 +1221,7 @@ impl Strategy for ConfluenceScoringEngine {
             }
             let index = bars.len().saturating_sub(1);
             let evaluated =
-                self.evaluate_card(card, &values, index, position_start, &mut delay_states)?;
+                self.evaluate_card(card, values, index, position_start, &mut delay_states)?;
             let trace = DecisionTrace {
                 card_name: card.id.clone(),
                 ready: evaluated.ready,

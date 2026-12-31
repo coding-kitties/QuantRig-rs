@@ -5,7 +5,7 @@ use crate::domain::data_provider::{
 };
 use crate::domain::{BacktestError, Result};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) enum History {
     Candles(PreparedMarketData, TimeFrame),
@@ -15,7 +15,7 @@ pub(super) enum History {
 
 /// Run-local snapshot of all distinct inputs. No provider calls occur during reads.
 pub struct PreparedData {
-    histories: HashMap<String, (Rc<History>, usize)>,
+    histories: HashMap<String, (Arc<History>, usize)>,
     quotes: HashMap<Universe, String>,
     end: i64,
 }
@@ -43,7 +43,8 @@ impl DataProviderService {
             {
                 quotes.insert(u.clone(), quote.identifier.clone());
             }
-            let load = || Self::load_history(index, range, source).map(Rc::new);
+            let fill = cache.as_ref().is_some_and(|c| c.fill_missing_data);
+            let load = || Self::load_history(index, range, source, fill).map(Arc::new);
             let history = match &mut cache {
                 Some(context) => context.get_or_load(source, range, load)?,
                 None => load()?,
@@ -61,6 +62,7 @@ impl DataProviderService {
         index: &IndexedProviders<'_>,
         range: BacktestDateRange,
         source: &DataSource,
+        fill: bool,
     ) -> Result<History> {
         let fetch = source.fetch_range(range)?;
         let bounds = fetch.start()..=fetch.end();
@@ -86,6 +88,10 @@ impl DataProviderService {
                         return Err(gap(source, expected));
                     }
                 }
+                if fill && source.missing_data_policy == MissingDataPolicy::Allow {
+                    fill_gaps(&mut data, frame.seconds())?;
+                }
+                data.indexed = true;
                 // Vendor candles are open-stamped. Only the engine's projection uses close time.
                 data.bars.retain_mut(|bar| {
                     let Some(close) = bar.timestamp.checked_add(frame.seconds()) else {
@@ -136,6 +142,46 @@ impl DataProviderService {
     }
 }
 
+/// Never backfill from a future observation or extrapolate beyond the last candle.
+fn fill_gaps(data: &mut PreparedMarketData, step: i64) -> Result<()> {
+    if !data
+        .ohlcv
+        .windows(2)
+        .any(|w| w[1].timestamp.abs_diff(w[0].timestamp) > step as u64)
+    {
+        return Ok(());
+    }
+    let original = std::mem::take(&mut data.ohlcv);
+    for row in original {
+        if let Some(prev) = data.ohlcv.last().copied() {
+            let delta = row.timestamp.abs_diff(prev.timestamp);
+            if delta % step as u64 != 0 {
+                return Err(BacktestError::MarketData(
+                    "irregular candle grid cannot be filled".into(),
+                ));
+            }
+            let missing = usize::try_from(delta / step as u64 - 1)
+                .map_err(|_| BacktestError::InvalidAccountValue)?;
+            data.ohlcv
+                .try_reserve(missing)
+                .map_err(|e| BacktestError::Resource(e.to_string()))?;
+            for offset in 1..=missing {
+                data.ohlcv.push(OhlcvBar {
+                    timestamp: prev.timestamp + offset as i64 * step,
+                    open: prev.close,
+                    high: prev.close,
+                    low: prev.close,
+                    close: prev.close,
+                    volume: 0.0,
+                });
+            }
+        }
+        data.ohlcv.push(row);
+    }
+    data.bars = data.ohlcv.iter().copied().map(Into::into).collect();
+    Ok(())
+}
+
 fn gap(source: &DataSource, timestamp: i64) -> BacktestError {
     BacktestError::MarketData(format!(
         "missing candle for {} at {timestamp}",
@@ -144,6 +190,44 @@ fn gap(source: &DataSource, timestamp: i64) -> BacktestError {
 }
 
 impl PreparedData {
+    /// Include secondary series and publication times, independent of map iteration order.
+    pub(crate) fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut entries: Vec<_> = self.histories.iter().collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        for (id, (history, window)) in entries {
+            hash.update(format!("{id:?}:{window}:"));
+            match history.as_ref() {
+                History::Candles(data, frame) => {
+                    hash.update(frame.seconds().to_le_bytes());
+                    for c in &data.ohlcv {
+                        hash.update(c.timestamp.to_le_bytes());
+                        for value in [c.open, c.high, c.low, c.close, c.volume] {
+                            hash.update(value.to_le_bytes());
+                        }
+                    }
+                }
+                History::Tickers(rows) => {
+                    hash.update(b"tickers");
+                    for row in rows {
+                        hash.update(row.timestamp.to_le_bytes());
+                        for value in [row.bid, row.ask, row.last] {
+                            hash.update(value.to_le_bytes());
+                        }
+                    }
+                }
+                History::Custom(rows) => {
+                    hash.update(b"custom");
+                    for row in rows {
+                        hash.update(format!("{row:?}"));
+                    }
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     /// A bounded view can be narrowed, never advanced beyond its original decision time.
     pub fn at(&self, timestamp: i64) -> StrategyData<'_> {
         StrategyData {

@@ -1,7 +1,7 @@
 use quantrig_rs::app::{
-    AppContainer, BacktestDateRange, BacktestError, BacktestMode, BacktestResult, BacktestWindow,
-    Backtester, BacktestingModule, Bar, Fill, LongRules, Result, RunConfiguration, Signal,
-    SnapshotInterval, StopLoss, Strategy, Study, TradeRepository, Universe,
+    AppContainer, BacktestDateRange, BacktestError, BacktestMode, BacktestResult,
+    BacktestRunConfiguration, BacktestWindow, Backtester, BacktestingModule, Bar, Fill, LongRules,
+    Result, Signal, SnapshotInterval, StopLoss, Strategy, Study, TradeRepository, Universe,
 };
 use quantrig_rs::domain::backtesting::BacktestEngine;
 use quantrig_rs::infrastructure::data_providers::{
@@ -182,10 +182,11 @@ fn app_selects_daily_or_settled_fill_snapshots_per_run() {
     let transactions = app
         .run_backtest(
             &RisingClose,
-            RunConfiguration {
-                study: &study,
+            BacktestRunConfiguration {
                 snapshot_interval: SnapshotInterval::EveryTransaction,
-            },
+                ..Default::default()
+            }
+            .for_study(&study),
         )
         .unwrap();
     assert_eq!(
@@ -222,18 +223,21 @@ fn event_snapshots_follow_execution_and_exclude_warmup() {
         candle(Bar::from_close(6, 4.0)),
     ]))
     .unwrap();
-    let config = |snapshot_interval| RunConfiguration {
-        study: &study,
+    let config = |snapshot_interval| BacktestRunConfiguration {
         snapshot_interval,
+        ..Default::default()
     };
     let transactions = app
-        .run_backtest(&RisingClose, config(SnapshotInterval::EveryTransaction))
+        .run_backtest(
+            &RisingClose,
+            config(SnapshotInterval::EveryTransaction).for_study(&study),
+        )
         .unwrap();
     assert_eq!(snapshot_values(&transactions), [(4, 100.0), (6, 80.0)]);
     let reports = app
         .run_backtests(
             &[&RisingClose, &RisingClose],
-            config(SnapshotInterval::StrategyIteration),
+            config(SnapshotInterval::StrategyIteration).for_study(&study),
         )
         .unwrap();
     for report in reports {
@@ -274,6 +278,13 @@ fn app_container_resolves_a_replacement_engine() {
             bars: &[Bar],
         ) -> Result<BacktestResult> {
             Ok(BacktestResult {
+                trading_symbol: study.universe.trading_symbol.clone(),
+                event_driven: false,
+                metadata: Default::default(),
+                deposits: vec![],
+                signal_events: vec![],
+                run_reports: vec![],
+                run_id: None,
                 study_name: study.name.clone(),
                 strategy_name: strategy.name().into(),
                 fills: Vec::new(),

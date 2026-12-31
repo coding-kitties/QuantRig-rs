@@ -64,6 +64,7 @@ impl DataProviderService {
             )));
         }
         Ok(PreparedMarketData {
+            indexed: false,
             market: universe.market.clone(),
             symbol: universe.symbol.clone(),
             trading_symbol: universe.trading_symbol.clone(),
@@ -76,6 +77,7 @@ impl DataProviderService {
 
 /// Owned, validated bar history for one universe and fetch range.
 pub struct PreparedMarketData {
+    indexed: bool,
     market: String,
     symbol: String,
     trading_symbol: String,
@@ -118,6 +120,10 @@ impl PreparedMarketData {
 }
 
 impl DataProvider for PreparedMarketData {
+    fn execution_candles(&self) -> Option<&[OhlcvBar]> {
+        self.indexed.then_some(&self.ohlcv[..self.bars.len()])
+    }
+
     fn bars(&self, universe: &Universe, range: BacktestDateRange) -> Result<&[Bar]> {
         if universe.market != self.market
             || universe.symbol != self.symbol

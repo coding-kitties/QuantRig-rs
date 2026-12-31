@@ -6,12 +6,11 @@ use shaku::{Component, Interface, module};
 
 use crate::domain::Result;
 use crate::domain::backtesting::{
-    BacktestEngine, BacktestResult, RunConfiguration, Study, TradeRepository,
+    BacktestEngine, BacktestExecutor, BacktestResult, RunConfiguration, Study, TradeRepository,
 };
 use crate::domain::models::Bar;
-use crate::infrastructure::services::backtesting::{
-    ExecutionTiming, InMemoryFillRepository, run_simulation,
-};
+use crate::infrastructure::services::backtesting::{ExecutionTiming, InMemoryFillRepository};
+use crate::services::backtesting::{EventBacktestExecutor, VectorBacktestExecutor};
 use crate::strategies::Strategy;
 
 trait TradeRepositoryFactory: Interface {
@@ -68,7 +67,7 @@ impl BacktestingModule {
         Self(
             BacktestingBindings::builder()
                 .with_component_parameters::<RunScopedEngine>(RunScopedEngineParameters {
-                    timing: ExecutionTiming::NextClose,
+                    timing: ExecutionTiming::NextBar,
                 })
                 .build(),
         )
@@ -113,6 +112,19 @@ struct RunScopedEngine {
 }
 
 impl BacktestEngine for RunScopedEngine {
+    fn run_combined(
+        &self,
+        config: RunConfiguration<'_>,
+        inputs: &[crate::domain::backtesting::ExecutionInput<'_>],
+    ) -> Result<BacktestResult> {
+        if self.timing != ExecutionTiming::NextBar {
+            return Err(crate::domain::BacktestError::InvalidInput(
+                "combined strategies require an event engine",
+            ));
+        }
+        EventBacktestExecutor.execute_combined(config, inputs, &|| self.repository.create())
+    }
+
     fn run(&self, study: &Study, strategy: &dyn Strategy, bars: &[Bar]) -> Result<BacktestResult> {
         self.run_configured(study.into(), strategy, bars)
     }
@@ -123,8 +135,10 @@ impl BacktestEngine for RunScopedEngine {
         strategy: &dyn Strategy,
         bars: &[Bar],
     ) -> Result<BacktestResult> {
-        run_simulation(self.timing, config, strategy, bars, || {
-            self.repository.create()
-        })
+        let executor: &dyn BacktestExecutor = match self.timing {
+            ExecutionTiming::SignalClose => &VectorBacktestExecutor,
+            ExecutionTiming::NextBar => &EventBacktestExecutor,
+        };
+        executor.execute(config, strategy, bars, &|| self.repository.create())
     }
 }

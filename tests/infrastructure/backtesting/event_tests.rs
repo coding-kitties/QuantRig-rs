@@ -6,7 +6,7 @@ use quantrig_rs::app::{
 };
 use quantrig_rs::domain::backtesting::BacktestEngine;
 use quantrig_rs::infrastructure::data_providers::{InMemoryOhlcvDataProvider, OhlcvBar};
-use quantrig_rs::infrastructure::services::backtesting::EventBacktestEngine;
+use quantrig_rs::services::backtesting::EventBacktestExecutor;
 use quantrig_rs::{AppConfig, BacktestMode, TradingStorage, create_app};
 
 fn study() -> Study {
@@ -148,7 +148,7 @@ fn contextual_strategy_sees_the_previous_intent_fill_before_its_next_decision() 
         Bar::from_close(3, 10.0),
         Bar::from_close(4, 15.0),
     ];
-    let result = EventBacktestEngine
+    let result = EventBacktestExecutor
         .run(&study(), &ContextualStrategy, &bars)
         .unwrap();
     assert_eq!(
@@ -203,7 +203,7 @@ fn stop_detected_at_one_close_settles_at_the_following_close() {
         Bar::from_close(4, 8.0),
         Bar::from_close(5, 6.0),
     ];
-    let result = EventBacktestEngine
+    let result = EventBacktestExecutor
         .run(&study, &StopStrategy, &bars)
         .unwrap();
     assert_eq!(result.fills.len(), 2);
