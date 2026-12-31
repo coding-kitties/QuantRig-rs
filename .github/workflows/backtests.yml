@@ -1,11 +1,12 @@
-name: Cross-platform Rust tests
-on: [push, pull_request]
+name: Rust build and test
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  build-and-test:
+    name: Build and test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -13,4 +14,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --all-targets
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Build library and examples in release mode
+        run: cargo build --locked --release --lib --examples
+      - name: Run all tests, including backtest scenarios
+        run: cargo test --locked --all-targets

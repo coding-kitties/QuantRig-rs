@@ -99,6 +99,9 @@ capture and storage directories are not supported for this entry point.
 
 Run `cargo test --locked --test scenarios` or select a suite, for example
 `cargo test --locked --test scenarios -- vector_vs_event_backtests`.
+The [Rust build and test workflow](.github/workflows/backtests.yml) runs on
+pushes, pull requests, and manual dispatch. On Linux, macOS, and Windows it
+builds the library and examples in release mode, then runs the full test suite.
 The [scenario tests](tests/scenarios/) exercise the public app with
 `ConfluenceScoringStrategy` definitions and offline [OHLCV fixtures](tests/resources/).
 The [event adapter tests](tests/infrastructure/backtesting/event_tests.rs)
